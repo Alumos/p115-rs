@@ -1,0 +1,13 @@
+[settings]
+idiomatic_version_file_enable_tools = ["rust"]
+
+[tools]
+sccache = "latest"
+cargo-nextest = "latest"
+cargo-binstall = "latest"
+cargo-deny = "latest"
+"cargo:bacon" = "latest"
+
+[env]
+RUSTC_WRAPPER = "sccache"
+RUST_LOG = "p115=debug"

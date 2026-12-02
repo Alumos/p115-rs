@@ -1,0 +1,57 @@
+[workspace]
+resolver = "3"
+members = [
+  "crates/p115-core",
+  "crates/p115-cipher",
+  "crates/p115-client",
+  "crates/p115-fs",
+  "crates/p115-302",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+license = "MIT OR Apache-2.0"
+authors = ["p115-rs Contributors"]
+repository = "https://github.com/Alumos/p115-rs"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+
+[workspace.dependencies]
+p115-core = { version = "0.1.0", path = "crates/p115-core" }
+p115-cipher = { version = "0.1.0", path = "crates/p115-cipher" }
+p115-client = { version = "0.1.0", path = "crates/p115-client" }
+p115-fs = { version = "0.1.0", path = "crates/p115-fs" }
+p115-302 = { version = "0.1.0", path = "crates/p115-302" }
+
+async-trait = "0.1"
+aes = "0.9"
+base64 = "0.23"
+bytes = "1.12"
+cbc = "0.2"
+crc32fast = "1.5"
+criterion = "0.8"
+dashmap = "6.2"
+futures-core = "0.3"
+md-5 = "0.11"
+p224 = "0.13"
+rand = "0.10"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "cookies", "json", "stream"] }
+rsa = "0.10"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha1 = "0.11"
+thiserror = "2.0"
+tokio = { version = "1.54", default-features = false }
+tracing = "0.1"
+url = "2.5"
+wiremock = "0.6"

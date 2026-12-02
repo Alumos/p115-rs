@@ -1,0 +1,24 @@
+[package]
+name = "p115-cipher"
+description = "Clean-room cryptographic primitives and Base-36 pickcode codecs for 115 Cloud"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+aes.workspace = true
+base64.workspace = true
+cbc.workspace = true
+crc32fast.workspace = true
+md-5.workspace = true
+p115-core.workspace = true
+p224.workspace = true
+rand.workspace = true
+rsa.workspace = true
+sha1.workspace = true
+
+[lints]
+workspace = true

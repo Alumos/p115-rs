@@ -1,0 +1,16 @@
+[package]
+name = "p115-302"
+description = "Lightweight User-Agent-aware 302 direct-link resolver primitives for p115-rs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+p115-client.workspace = true
+p115-core.workspace = true
+
+[lints]
+workspace = true

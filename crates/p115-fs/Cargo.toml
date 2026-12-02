@@ -1,0 +1,18 @@
+[package]
+name = "p115-fs"
+description = "Async directory streams, incremental life event cursors, and share tree traversal for p115-rs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+bytes.workspace = true
+futures-core.workspace = true
+p115-client.workspace = true
+p115-core.workspace = true
+
+[lints]
+workspace = true
