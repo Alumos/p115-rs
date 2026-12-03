@@ -21,6 +21,7 @@ use crate::models::{value_to_bool, value_to_i64};
 pub enum ApiDomain {
     WebApi,
     ProApi,
+    QrCodeApi,
     PassportApi,
     CloudDownload,
     LifeApi,
@@ -48,6 +49,7 @@ pub(crate) struct RequestSpec<'a> {
 
 pub(crate) struct GuardedTransport {
     http: reqwest::Client,
+    default_timeout: Duration,
     credentials: Credentials,
     default_user_agent: String,
     singleflight: Singleflight<TransportResponse>,
@@ -55,6 +57,7 @@ pub(crate) struct GuardedTransport {
     rate_limiter: AdaptiveRateLimiter,
     web_pool: EndpointPool,
     pro_pool: EndpointPool,
+    qrcode_pool: EndpointPool,
     passport_pool: EndpointPool,
     cloud_pool: EndpointPool,
     life_pool: EndpointPool,
@@ -72,6 +75,7 @@ impl GuardedTransport {
         default_user_agent: String,
         web_pool: Option<EndpointPool>,
         pro_pool: Option<EndpointPool>,
+        qrcode_pool: Option<EndpointPool>,
         passport_pool: Option<EndpointPool>,
         cloud_pool: Option<EndpointPool>,
         life_pool: Option<EndpointPool>,
@@ -93,6 +97,7 @@ impl GuardedTransport {
 
         Ok(Self {
             http,
+            default_timeout: timeout,
             credentials,
             default_user_agent,
             singleflight,
@@ -103,6 +108,9 @@ impl GuardedTransport {
             }),
             pro_pool: pro_pool.unwrap_or_else(|| {
                 EndpointPool::for_class(EndpointClass::ProApi, Arc::clone(clock))
+            }),
+            qrcode_pool: qrcode_pool.unwrap_or_else(|| {
+                EndpointPool::for_class(EndpointClass::QrCodeApi, Arc::clone(clock))
             }),
             passport_pool: passport_pool.unwrap_or_else(|| {
                 EndpointPool::for_class(EndpointClass::PassportApi, Arc::clone(clock))
@@ -138,19 +146,40 @@ impl GuardedTransport {
     }
 
     pub(crate) async fn execute(&self, spec: RequestSpec<'_>) -> Result<TransportResponse> {
+        self.execute_inner(spec, None).await
+    }
+
+    /// Executes a request while guaranteeing at least `min_timeout` for long-polling endpoints.
+    pub(crate) async fn execute_with_min_timeout(
+        &self,
+        spec: RequestSpec<'_>,
+        min_timeout: Duration,
+    ) -> Result<TransportResponse> {
+        self.execute_inner(spec, Some(min_timeout)).await
+    }
+
+    async fn execute_inner(
+        &self,
+        spec: RequestSpec<'_>,
+        min_timeout: Option<Duration>,
+    ) -> Result<TransportResponse> {
         if spec.kind == OperationKind::Read
             && let Some(raw_key) = spec.coalesce_key.as_ref()
         {
             let scoped_key = format!("{}|{}", self.credentials.account_cache_tag(), raw_key);
             return self
                 .singleflight
-                .execute(scoped_key, || self.execute_uncached(&spec))
+                .execute(scoped_key, || self.execute_uncached(&spec, min_timeout))
                 .await;
         }
-        self.execute_uncached(&spec).await
+        self.execute_uncached(&spec, min_timeout).await
     }
 
-    async fn execute_uncached(&self, spec: &RequestSpec<'_>) -> Result<TransportResponse> {
+    async fn execute_uncached(
+        &self,
+        spec: &RequestSpec<'_>,
+        min_timeout: Option<Duration>,
+    ) -> Result<TransportResponse> {
         // Stage 2: Circuit-breaker gate
         let permit = self.circuit_breaker.before_request().await?;
 
@@ -172,6 +201,9 @@ impl GuardedTransport {
         };
 
         let mut req = self.http.request(spec.method.clone(), url).headers(headers);
+        if let Some(min) = min_timeout {
+            req = req.timeout(self.default_timeout.max(min));
+        }
         if let Some(form) = spec.form {
             req = req.form(form);
         }
@@ -341,6 +373,7 @@ impl GuardedTransport {
         match domain {
             ApiDomain::WebApi => &self.web_pool,
             ApiDomain::ProApi => &self.pro_pool,
+            ApiDomain::QrCodeApi => &self.qrcode_pool,
             ApiDomain::PassportApi => &self.passport_pool,
             ApiDomain::CloudDownload => &self.cloud_pool,
             ApiDomain::LifeApi => &self.life_pool,

@@ -1,5 +1,7 @@
 //! Strongly-typed 115 API data models with tolerant mixed-type JSON deserializers.
 
+use std::fmt;
+
 use p115_core::ClientApp;
 use serde::{Deserialize, Deserializer};
 
@@ -33,6 +35,56 @@ pub enum QrPollState {
     Expired,
 }
 
+/// `OpenAPI` PKCE QR authorization session returned by [`crate::P115Client::openapi_qr_start`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct OpenApiQrSession {
+    pub uid: String,
+    pub time: i64,
+    pub sign: String,
+    pub qrcode_url: String,
+    pub client_id: String,
+    pub code_verifier: String,
+}
+
+impl fmt::Debug for OpenApiQrSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OpenApiQrSession")
+            .field("uid", &self.uid)
+            .field("time", &self.time)
+            .field("client_id", &self.client_id)
+            .field("code_verifier", &"<redacted>")
+            .finish_non_exhaustive()
+    }
+}
+
+/// `OAuth2` token pair issued by 115 `OpenAPI` (`/open/deviceCodeToToken` or `/open/refreshToken`).
+#[derive(Clone, PartialEq, Eq)]
+pub struct OpenApiTokenResult {
+    pub access_token: String,
+    pub refresh_token: String,
+    pub expires_in_sec: u64,
+}
+
+impl fmt::Debug for OpenApiTokenResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OpenApiTokenResult")
+            .field("access_token", &"<redacted>")
+            .field("refresh_token", &"<redacted>")
+            .field("expires_in_sec", &self.expires_in_sec)
+            .finish()
+    }
+}
+
+/// Polling state returned by [`crate::P115Client::openapi_qr_poll`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpenApiQrPollState {
+    Waiting,
+    Scanned,
+    Confirmed(OpenApiTokenResult),
+    Cancelled,
+    Expired,
+}
+
 /// Authenticated user profile summary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UserInfo {
@@ -54,6 +106,13 @@ pub struct FsNode {
     pub mtime: Option<i64>,
 }
 
+/// Breadcrumb ancestor component returned inside [`FsFilePage::path`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FsBreadcrumb {
+    pub cid: u64,
+    pub name: String,
+}
+
 /// Paginated directory listing returned by [`crate::P115Client::fs_files`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FsFilePage {
@@ -61,7 +120,16 @@ pub struct FsFilePage {
     pub offset: u64,
     pub limit: u32,
     pub count: u64,
+    pub path: Vec<FsBreadcrumb>,
     pub items: Vec<FsNode>,
+}
+
+/// Cloud storage quota summary for an authenticated 115 account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpaceInfo {
+    pub total_bytes: u64,
+    pub used_bytes: u64,
+    pub remain_bytes: u64,
 }
 
 /// Resolved direct CDN download URL paired with the `User-Agent` bound to it.
@@ -165,6 +233,46 @@ impl RawFsItem {
 }
 
 #[derive(Debug, Deserialize)]
+pub(crate) struct RawOpenFsItem {
+    #[serde(default, deserialize_with = "opt_u64_from_any")]
+    pub fid: Option<u64>,
+    #[serde(default, deserialize_with = "opt_u64_from_any")]
+    pub pid: Option<u64>,
+    #[serde(default, deserialize_with = "opt_u64_from_any")]
+    pub fc: Option<u64>,
+    #[serde(default, rename = "fn")]
+    pub name: String,
+    #[serde(default, deserialize_with = "opt_u64_from_any")]
+    pub fs: Option<u64>,
+    #[serde(default)]
+    pub pc: Option<String>,
+    #[serde(default)]
+    pub sha1: Option<String>,
+    #[serde(default, deserialize_with = "opt_i64_from_any")]
+    pub upt: Option<i64>,
+    #[serde(default, deserialize_with = "opt_i64_from_any")]
+    pub uppt: Option<i64>,
+}
+
+impl RawOpenFsItem {
+    pub(crate) fn into_fs_node(self, fallback_cid: u64) -> Option<FsNode> {
+        let id = self.fid?;
+        let is_dir = self.fc == Some(0)
+            || (self.fc.is_none() && self.sha1.as_deref().unwrap_or("").is_empty());
+        Some(FsNode {
+            id,
+            parent_id: self.pid.unwrap_or(fallback_cid),
+            name: self.name,
+            is_dir,
+            size_bytes: self.fs.unwrap_or(0),
+            pickcode: self.pc.filter(|s| !s.is_empty()),
+            sha1: self.sha1.filter(|s| !s.is_empty()),
+            mtime: self.upt.or(self.uppt),
+        })
+    }
+}
+
+#[derive(Debug, Deserialize)]
 pub(crate) struct RawShareItem {
     #[serde(default, deserialize_with = "opt_u64_from_any")]
     pub fid: Option<u64>,
@@ -211,6 +319,23 @@ pub(crate) fn value_to_u64(val: &serde_json::Value) -> Option<u64> {
         }
         _ => None,
     }
+}
+
+#[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+pub(crate) fn value_to_u64_lossy(val: &serde_json::Value) -> Option<u64> {
+    value_to_u64(val).or_else(|| match val {
+        serde_json::Value::Number(n) => n
+            .as_f64()
+            .filter(|&f| f.is_finite() && f >= 0.0)
+            .map(|f| f.round() as u64),
+        serde_json::Value::String(s) => s
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|&f| f.is_finite() && f >= 0.0)
+            .map(|f| f.round() as u64),
+        _ => None,
+    })
 }
 
 pub(crate) fn value_to_i64(val: &serde_json::Value) -> Option<i64> {

@@ -15,6 +15,7 @@ const HEALTHY_THRESHOLD: f32 = 80.0;
 pub enum EndpointClass {
     WebApi,
     ProApi,
+    QrCodeApi,
     PassportApi,
     CloudDownload,
 }
@@ -50,12 +51,8 @@ impl EndpointPool {
                 "https://115vod.com/webapi".to_owned(),
             ],
             EndpointClass::ProApi => vec!["https://proapi.115.com".to_owned()],
-            EndpointClass::PassportApi => vec![
-                "https://qrcodeapi.115.com".to_owned(),
-                "https://passportapi.115.com".to_owned(),
-                "https://hnqrcodeapi.115.com".to_owned(),
-                "https://hnpassportapi.115.com".to_owned(),
-            ],
+            EndpointClass::QrCodeApi => vec!["https://qrcodeapi.115.com".to_owned()],
+            EndpointClass::PassportApi => vec!["https://passportapi.115.com".to_owned()],
             EndpointClass::CloudDownload => vec![
                 "https://clouddownload.115.com".to_owned(),
                 "https://lixian.115.com".to_owned(),

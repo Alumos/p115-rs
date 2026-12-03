@@ -1,9 +1,12 @@
 //! High-level asynchronous [`P115Client`] and [`P115ClientBuilder`].
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use p115_cipher::PickCode;
 use p115_cipher::m115;
 use p115_core::{
@@ -12,16 +15,20 @@ use p115_core::{
 };
 use reqwest::Method;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::credentials::Credentials;
 use crate::models::{
-    DirectUrl, FsFilePage, FsNode, LifeEvent, LifePage, QrLoginResult, QrPollState, QrSession,
-    RawFsItem, RawShareItem, ShareNode, SharePage, UserInfo, value_to_bool, value_to_i64,
-    value_to_u64,
+    DirectUrl, FsBreadcrumb, FsFilePage, FsNode, LifeEvent, LifePage, OpenApiQrPollState,
+    OpenApiQrSession, OpenApiTokenResult, QrLoginResult, QrPollState, QrSession, RawFsItem,
+    RawOpenFsItem, RawShareItem, ShareNode, SharePage, SpaceInfo, UserInfo, value_to_bool,
+    value_to_i64, value_to_u64, value_to_u64_lossy,
 };
 use crate::transport::{ApiDomain, GuardedTransport, RequestSpec, default_observer};
 
 const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+/// Minimum per-request timeout for `qrcodeapi.115.com/get/status/` (~30s HTTP long-poll).
+const QR_LONG_POLL_MIN_TIMEOUT: Duration = Duration::from_secs(40);
 
 /// Builder for configuring [`P115Client`] with custom policies, clocks, observers, and endpoint overrides.
 pub struct P115ClientBuilder {
@@ -98,6 +105,7 @@ impl P115ClientBuilder {
         for domain in [
             ApiDomain::WebApi,
             ApiDomain::ProApi,
+            ApiDomain::QrCodeApi,
             ApiDomain::PassportApi,
             ApiDomain::CloudDownload,
             ApiDomain::LifeApi,
@@ -119,6 +127,7 @@ impl P115ClientBuilder {
 
         let web_pool = take_pool(ApiDomain::WebApi)?;
         let pro_pool = take_pool(ApiDomain::ProApi)?;
+        let qrcode_pool = take_pool(ApiDomain::QrCodeApi)?;
         let passport_pool = take_pool(ApiDomain::PassportApi)?;
         let cloud_pool = take_pool(ApiDomain::CloudDownload)?;
         let life_pool = take_pool(ApiDomain::LifeApi)?;
@@ -133,6 +142,7 @@ impl P115ClientBuilder {
             self.user_agent,
             web_pool,
             pro_pool,
+            qrcode_pool,
             passport_pool,
             cloud_pool,
             life_pool,
@@ -169,6 +179,11 @@ impl P115Client {
         self.transport.credentials()
     }
 
+    #[must_use]
+    fn is_openapi(&self) -> bool {
+        matches!(self.transport.credentials(), Credentials::OpenApi { .. })
+    }
+
     /// Returns the current circuit-breaker state.
     #[must_use]
     pub fn guard_state(&self) -> GuardState {
@@ -187,14 +202,16 @@ impl P115Client {
 
     /// Starts a 115 QR login session scoped to `app` (preventing session eviction across devices).
     pub async fn qr_start(&self, app: ClientApp) -> Result<QrSession> {
-        let path = format!("/api/1.0/{}/1.0/token/", app.as_str());
+        // 115 issues scannable QR tokens reliably from `/api/1.0/web/1.0/token/`;
+        // the target `app` (`apple_tv`, `os_mac`, etc.) is bound during cookie exchange.
+        const QR_TOKEN_PATH: &str = "/api/1.0/web/1.0/token/";
         let resp = self
             .transport
             .execute(RequestSpec {
-                domain: ApiDomain::PassportApi,
+                domain: ApiDomain::QrCodeApi,
                 kind: OperationKind::Read,
                 method: Method::GET,
-                path: &path,
+                path: QR_TOKEN_PATH,
                 query: &[],
                 form: None,
                 user_agent_override: None,
@@ -245,18 +262,21 @@ impl P115Client {
         ];
         let resp = self
             .transport
-            .execute(RequestSpec {
-                domain: ApiDomain::PassportApi,
-                kind: OperationKind::Read,
-                method: Method::GET,
-                path: "/get/status/",
-                query: &query,
-                form: None,
-                user_agent_override: None,
-                coalesce_key: None,
-                include_auth: false,
-                enforce_api_state: false,
-            })
+            .execute_with_min_timeout(
+                RequestSpec {
+                    domain: ApiDomain::QrCodeApi,
+                    kind: OperationKind::Read,
+                    method: Method::GET,
+                    path: "/get/status/",
+                    query: &query,
+                    form: None,
+                    user_agent_override: None,
+                    coalesce_key: None,
+                    include_auth: false,
+                    enforce_api_state: false,
+                },
+                QR_LONG_POLL_MIN_TIMEOUT,
+            )
             .await?;
 
         let state_code = resp.body.get("state").and_then(value_to_i64).unwrap_or(0);
@@ -301,7 +321,7 @@ impl P115Client {
         let resp = self
             .transport
             .execute(RequestSpec {
-                domain: ApiDomain::PassportApi,
+                domain: ApiDomain::QrCodeApi,
                 kind: OperationKind::Write,
                 method: Method::POST,
                 path: &path,
@@ -353,8 +373,230 @@ impl P115Client {
         })
     }
 
+    /// Starts a 115 `OpenAPI` PKCE QR authorization session for `client_id` (`AppID`).
+    pub async fn openapi_qr_start(&self, client_id: &str) -> Result<OpenApiQrSession> {
+        let trimmed_id = client_id.trim();
+        if trimmed_id.is_empty() {
+            return Err(P115Error::InvalidInput(
+                "client_id (AppID) cannot be empty".to_owned(),
+            ));
+        }
+
+        let mut entropy = [0u8; 32];
+        rand::fill(&mut entropy);
+        let mut code_verifier = String::with_capacity(64);
+        for b in entropy {
+            let _ = write!(code_verifier, "{b:02x}");
+        }
+        let digest = Sha256::digest(code_verifier.as_bytes());
+        let code_challenge = STANDARD.encode(digest);
+
+        let form = vec![
+            ("client_id".to_owned(), trimmed_id.to_owned()),
+            ("code_challenge".to_owned(), code_challenge),
+            ("code_challenge_method".to_owned(), "sha256".to_owned()),
+        ];
+
+        let resp = self
+            .transport
+            .execute(RequestSpec {
+                domain: ApiDomain::QrCodeApi,
+                kind: OperationKind::Write,
+                method: Method::POST,
+                path: "/open/authDeviceCode",
+                query: &[],
+                form: Some(&form),
+                user_agent_override: None,
+                coalesce_key: None,
+                include_auth: false,
+                enforce_api_state: true,
+            })
+            .await?;
+
+        let data = resp.body.get("data").ok_or_else(|| {
+            P115Error::Transport("missing `data` in openapi_qr_start response".to_owned())
+        })?;
+
+        let uid = data
+            .get("uid")
+            .and_then(Value::as_str)
+            .ok_or_else(|| P115Error::Transport("missing `data.uid` in OpenAPI QR".to_owned()))?
+            .to_owned();
+        let time = data
+            .get("time")
+            .and_then(value_to_i64)
+            .ok_or_else(|| P115Error::Transport("missing `data.time` in OpenAPI QR".to_owned()))?;
+        let sign = data
+            .get("sign")
+            .and_then(Value::as_str)
+            .ok_or_else(|| P115Error::Transport("missing `data.sign` in OpenAPI QR".to_owned()))?
+            .to_owned();
+        let qrcode_url = data
+            .get("qrcode")
+            .and_then(Value::as_str)
+            .map_or_else(|| format!("https://115.com/scan/dg-{uid}"), str::to_owned);
+
+        Ok(OpenApiQrSession {
+            uid,
+            time,
+            sign,
+            qrcode_url,
+            client_id: trimmed_id.to_owned(),
+            code_verifier,
+        })
+    }
+
+    /// Polls an `OpenAPI` PKCE QR authorization session and exchanges confirmed scans for OAuth tokens.
+    pub async fn openapi_qr_poll(&self, session: &OpenApiQrSession) -> Result<OpenApiQrPollState> {
+        let query = vec![
+            ("uid".to_owned(), session.uid.clone()),
+            ("time".to_owned(), session.time.to_string()),
+            ("sign".to_owned(), session.sign.clone()),
+        ];
+        let resp = self
+            .transport
+            .execute_with_min_timeout(
+                RequestSpec {
+                    domain: ApiDomain::QrCodeApi,
+                    kind: OperationKind::Read,
+                    method: Method::GET,
+                    path: "/get/status/",
+                    query: &query,
+                    form: None,
+                    user_agent_override: None,
+                    coalesce_key: None,
+                    include_auth: false,
+                    enforce_api_state: false,
+                },
+                QR_LONG_POLL_MIN_TIMEOUT,
+            )
+            .await?;
+
+        let state_code = resp.body.get("state").and_then(value_to_i64).unwrap_or(0);
+        if state_code == 0 {
+            return Ok(OpenApiQrPollState::Expired);
+        }
+
+        let status_code = resp
+            .body
+            .get("data")
+            .and_then(|d| d.get("status"))
+            .and_then(value_to_i64)
+            .unwrap_or(0);
+
+        match status_code {
+            0 => Ok(OpenApiQrPollState::Waiting),
+            1 => Ok(OpenApiQrPollState::Scanned),
+            2 => {
+                let token = self.exchange_openapi_token(session).await?;
+                Ok(OpenApiQrPollState::Confirmed(token))
+            }
+            -1 => Ok(OpenApiQrPollState::Expired),
+            -2 => Ok(OpenApiQrPollState::Cancelled),
+            other => Err(P115Error::ApiError {
+                code: other,
+                message: format!("unexpected OpenAPI QR poll status {other}"),
+            }),
+        }
+    }
+
+    async fn exchange_openapi_token(
+        &self,
+        session: &OpenApiQrSession,
+    ) -> Result<OpenApiTokenResult> {
+        let form = vec![
+            ("uid".to_owned(), session.uid.clone()),
+            ("code_verifier".to_owned(), session.code_verifier.clone()),
+        ];
+        let resp = self
+            .transport
+            .execute(RequestSpec {
+                domain: ApiDomain::QrCodeApi,
+                kind: OperationKind::Write,
+                method: Method::POST,
+                path: "/open/deviceCodeToToken",
+                query: &[],
+                form: Some(&form),
+                user_agent_override: None,
+                coalesce_key: None,
+                include_auth: false,
+                enforce_api_state: true,
+            })
+            .await?;
+
+        parse_openapi_token_response(&resp.body)
+    }
+
+    /// Refreshes an expired 115 `OpenAPI` `access_token` using `refresh_token`.
+    pub async fn openapi_refresh_token(&self, refresh_token: &str) -> Result<OpenApiTokenResult> {
+        let form = vec![("refresh_token".to_owned(), refresh_token.trim().to_owned())];
+        let resp = self
+            .transport
+            .execute(RequestSpec {
+                domain: ApiDomain::QrCodeApi,
+                kind: OperationKind::Write,
+                method: Method::POST,
+                path: "/open/refreshToken",
+                query: &[],
+                form: Some(&form),
+                user_agent_override: None,
+                coalesce_key: None,
+                include_auth: false,
+                enforce_api_state: true,
+            })
+            .await?;
+
+        parse_openapi_token_response(&resp.body)
+    }
+
+    /// Queries the authenticated user's profile via 115 `OpenAPI` (`/open/user/info`).
+    pub async fn user_info_open(&self) -> Result<UserInfo> {
+        let resp = self
+            .transport
+            .execute(RequestSpec {
+                domain: ApiDomain::ProApi,
+                kind: OperationKind::Read,
+                method: Method::GET,
+                path: "/open/user/info",
+                query: &[],
+                form: None,
+                user_agent_override: None,
+                coalesce_key: Some("open_user_info".to_owned()),
+                include_auth: true,
+                enforce_api_state: true,
+            })
+            .await?;
+
+        let data = resp.body.get("data").ok_or_else(|| {
+            P115Error::Transport("missing `data` in OpenAPI user_info response".to_owned())
+        })?;
+        let user_id = data.get("user_id").and_then(value_to_u64).ok_or_else(|| {
+            P115Error::Transport("missing `user_id` in OpenAPI user_info".to_owned())
+        })?;
+        let user_name = data
+            .get("user_name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let is_vip = data
+            .get("vip_info")
+            .and_then(|v| v.get("is_vip"))
+            .and_then(value_to_bool)
+            .unwrap_or(false);
+
+        Ok(UserInfo {
+            user_id,
+            user_name,
+            is_vip,
+        })
+    }
+
     /// Queries the current authenticated user's basic info and VIP status.
+    /// Automatically dispatches to `OpenAPI` when configured with [`Credentials::OpenApi`].
     pub async fn user_info(&self) -> Result<UserInfo> {
+        if self.is_openapi() {
+            return self.user_info_open().await;
+        }
         let query = vec![
             ("ct".to_owned(), "ajax".to_owned()),
             ("ac".to_owned(), "get_user_aq".to_owned()),
@@ -404,6 +646,55 @@ impl P115Client {
         })
     }
 
+    /// Queries total, used, and remaining cloud storage space for the authenticated account.
+    pub async fn space_info(&self) -> Result<SpaceInfo> {
+        if self.is_openapi() {
+            let resp = self
+                .transport
+                .execute(RequestSpec {
+                    domain: ApiDomain::ProApi,
+                    kind: OperationKind::Read,
+                    method: Method::GET,
+                    path: "/open/user/info",
+                    query: &[],
+                    form: None,
+                    user_agent_override: None,
+                    coalesce_key: Some("open_user_info".to_owned()),
+                    include_auth: true,
+                    enforce_api_state: true,
+                })
+                .await?;
+            let space_obj = resp
+                .body
+                .get("data")
+                .and_then(|d| d.get("rt_space_info").or_else(|| d.get("space_info")));
+            return parse_space_info(space_obj);
+        }
+
+        let query = vec![("count_space_nums".to_owned(), "0".to_owned())];
+        let resp = self
+            .transport
+            .execute(RequestSpec {
+                domain: ApiDomain::WebApi,
+                kind: OperationKind::Read,
+                method: Method::GET,
+                path: "/files/index_info",
+                query: &query,
+                form: None,
+                user_agent_override: None,
+                coalesce_key: Some("space_info".to_owned()),
+                include_auth: true,
+                enforce_api_state: true,
+            })
+            .await?;
+
+        let space_obj = resp
+            .body
+            .get("data")
+            .and_then(|d| d.get("space_info").or_else(|| d.get("rt_space_info")));
+        parse_space_info(space_obj)
+    }
+
     /// Lists a single page of files/directories under `cid` (`limit` clamped to `1..=1150`).
     pub async fn fs_files(&self, cid: u64, offset: u64, limit: u32) -> Result<FsFilePage> {
         let effective_limit = limit.clamp(1, 1150);
@@ -414,15 +705,30 @@ impl P115Client {
             ("limit".to_owned(), effective_limit.to_string()),
             ("show_dir".to_owned(), "1".to_owned()),
             ("count_folders".to_owned(), "1".to_owned()),
+            ("fc_mix".to_owned(), "0".to_owned()),
         ];
-        let coalesce = format!("fs_files:{cid}:{offset}:{effective_limit}");
+
+        let (domain, path, coalesce) = if self.is_openapi() {
+            (
+                ApiDomain::ProApi,
+                "/open/ufile/files",
+                format!("open_fs_files:{cid}:{offset}:{effective_limit}"),
+            )
+        } else {
+            (
+                ApiDomain::WebApi,
+                "/files",
+                format!("fs_files:{cid}:{offset}:{effective_limit}"),
+            )
+        };
+
         let resp = self
             .transport
             .execute(RequestSpec {
-                domain: ApiDomain::WebApi,
+                domain,
                 kind: OperationKind::Read,
                 method: Method::GET,
-                path: "/files",
+                path,
                 query: &query,
                 form: None,
                 user_agent_override: None,
@@ -433,25 +739,61 @@ impl P115Client {
             .await?;
 
         let count = resp.body.get("count").and_then(value_to_u64).unwrap_or(0);
-        let raw_items: Vec<RawFsItem> = resp
-            .body
-            .get("data")
-            .cloned()
-            .map(serde_json::from_value)
-            .transpose()
-            .map_err(|e| P115Error::Transport(format!("failed parsing fs_files `data`: {e}")))?
-            .unwrap_or_default();
+        if cid != 0
+            && let Some(resp_cid) = resp.body.get("cid").and_then(value_to_u64)
+            && resp_cid != cid
+        {
+            return Err(P115Error::DirectoryNotFound { cid });
+        }
 
-        let items = raw_items
-            .into_iter()
-            .filter_map(|raw| raw.into_fs_node(cid))
-            .collect();
+        let mut items: Vec<FsNode> = if self.is_openapi() {
+            let raw_items: Vec<RawOpenFsItem> = resp
+                .body
+                .get("data")
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|e| {
+                    P115Error::Transport(format!("failed parsing OpenAPI fs_files `data`: {e}"))
+                })?
+                .unwrap_or_default();
+            raw_items
+                .into_iter()
+                .filter_map(|raw| raw.into_fs_node(cid))
+                .collect()
+        } else {
+            let raw_items: Vec<RawFsItem> = resp
+                .body
+                .get("data")
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|e| P115Error::Transport(format!("failed parsing fs_files `data`: {e}")))?
+                .unwrap_or_default();
+            raw_items
+                .into_iter()
+                .filter_map(|raw| raw.into_fs_node(cid))
+                .collect()
+        };
+
+        // Guardrail 1: Detect silent fallback to root (`cid=0`) when querying a deleted/missing CID.
+        if cid != 0 && items.iter().any(|node| node.parent_id != cid) {
+            return Err(P115Error::DirectoryNotFound { cid });
+        }
+
+        // Guardrail 2: Truncate paginated results once `offset` reaches or exceeds `count`.
+        if offset >= count {
+            items.clear();
+        }
+
+        let path_breadcrumbs = parse_fs_breadcrumbs(&resp.body, cid);
 
         Ok(FsFilePage {
             cid,
             offset,
             limit: effective_limit,
             count,
+            path: path_breadcrumbs,
             items,
         })
     }
@@ -459,13 +801,18 @@ impl P115Client {
     /// Fetches metadata for a single file or directory ID.
     pub async fn fs_file(&self, file_id: u64) -> Result<FsNode> {
         let query = vec![("file_id".to_owned(), file_id.to_string())];
+        let (domain, path) = if self.is_openapi() {
+            (ApiDomain::ProApi, "/open/folder/get_info")
+        } else {
+            (ApiDomain::WebApi, "/files/get_info")
+        };
         let resp = self
             .transport
             .execute(RequestSpec {
-                domain: ApiDomain::WebApi,
+                domain,
                 kind: OperationKind::Read,
                 method: Method::GET,
-                path: "/files/get_info",
+                path,
                 query: &query,
                 form: None,
                 user_agent_override: None,
@@ -482,6 +829,10 @@ impl P115Client {
             .cloned()
             .ok_or_else(|| P115Error::Transport("missing `data` in fs_file".to_owned()))?;
 
+        if let Some(node) = parse_open_folder_info(&item_val) {
+            return Ok(node);
+        }
+
         let raw: RawFsItem = serde_json::from_value(item_val)
             .map_err(|e| P115Error::Transport(format!("failed parsing fs_file item: {e}")))?;
 
@@ -491,17 +842,32 @@ impl P115Client {
 
     /// Creates a directory named `name` inside `parent_id` and returns the new `cid`.
     pub async fn fs_mkdir(&self, parent_id: u64, name: &str) -> Result<u64> {
-        let form = vec![
-            ("pid".to_owned(), parent_id.to_string()),
-            ("cname".to_owned(), name.to_owned()),
-        ];
+        let (domain, path, form) = if self.is_openapi() {
+            (
+                ApiDomain::ProApi,
+                "/open/folder/add",
+                vec![
+                    ("pid".to_owned(), parent_id.to_string()),
+                    ("file_name".to_owned(), name.to_owned()),
+                ],
+            )
+        } else {
+            (
+                ApiDomain::WebApi,
+                "/files/add",
+                vec![
+                    ("pid".to_owned(), parent_id.to_string()),
+                    ("cname".to_owned(), name.to_owned()),
+                ],
+            )
+        };
         let resp = self
             .transport
             .execute(RequestSpec {
-                domain: ApiDomain::WebApi,
+                domain,
                 kind: OperationKind::Write,
                 method: Method::POST,
-                path: "/files/add",
+                path,
                 query: &[],
                 form: Some(&form),
                 user_agent_override: None,
@@ -513,7 +879,11 @@ impl P115Client {
 
         resp.body
             .get("cid")
-            .or_else(|| resp.body.get("data").and_then(|d| d.get("cid")))
+            .or_else(|| {
+                resp.body
+                    .get("data")
+                    .and_then(|d| d.get("cid").or_else(|| d.get("file_id")))
+            })
             .and_then(value_to_u64)
             .ok_or_else(|| P115Error::Transport("missing `cid` in fs_mkdir response".to_owned()))
     }
@@ -525,16 +895,77 @@ impl P115Client {
                 "fs_move requires at least one file ID".to_owned(),
             ));
         }
-        let mut form = vec![("pid".to_owned(), target_cid.to_string())];
-        for (idx, fid) in file_ids.iter().enumerate() {
-            form.push((format!("fid[{idx}]"), fid.to_string()));
+        // Guardrail 3: Reject automated moves targeting root directory `0`.
+        if target_cid == 0 {
+            return Err(P115Error::RootMoveForbidden);
         }
+        let (domain, path, form) = if self.is_openapi() {
+            (
+                ApiDomain::ProApi,
+                "/open/ufile/move",
+                vec![
+                    ("to_cid".to_owned(), target_cid.to_string()),
+                    ("file_ids".to_owned(), join_u64_csv(file_ids)),
+                ],
+            )
+        } else {
+            let mut form = vec![("pid".to_owned(), target_cid.to_string())];
+            for (idx, fid) in file_ids.iter().enumerate() {
+                form.push((format!("fid[{idx}]"), fid.to_string()));
+            }
+            (ApiDomain::WebApi, "/files/move", form)
+        };
         self.transport
             .execute(RequestSpec {
-                domain: ApiDomain::WebApi,
+                domain,
                 kind: OperationKind::Write,
                 method: Method::POST,
-                path: "/files/move",
+                path,
+                query: &[],
+                form: Some(&form),
+                user_agent_override: None,
+                coalesce_key: None,
+                include_auth: true,
+                enforce_api_state: true,
+            })
+            .await?;
+        Ok(())
+    }
+
+    /// Copies `file_ids` into `target_cid`.
+    pub async fn fs_copy(&self, file_ids: &[u64], target_cid: u64) -> Result<()> {
+        if file_ids.is_empty() {
+            return Err(P115Error::InvalidInput(
+                "fs_copy requires at least one file ID".to_owned(),
+            ));
+        }
+        // Guardrail 3: Reject automated copies targeting root directory `0`.
+        if target_cid == 0 {
+            return Err(P115Error::RootMoveForbidden);
+        }
+        let (domain, path, form) = if self.is_openapi() {
+            (
+                ApiDomain::ProApi,
+                "/open/ufile/copy",
+                vec![
+                    ("pid".to_owned(), target_cid.to_string()),
+                    ("file_id".to_owned(), join_u64_csv(file_ids)),
+                    ("nodupli".to_owned(), "0".to_owned()),
+                ],
+            )
+        } else {
+            let mut form = vec![("pid".to_owned(), target_cid.to_string())];
+            for (idx, fid) in file_ids.iter().enumerate() {
+                form.push((format!("fid[{idx}]"), fid.to_string()));
+            }
+            (ApiDomain::WebApi, "/files/copy", form)
+        };
+        self.transport
+            .execute(RequestSpec {
+                domain,
+                kind: OperationKind::Write,
+                method: Method::POST,
+                path,
                 query: &[],
                 form: Some(&form),
                 user_agent_override: None,
@@ -548,13 +979,28 @@ impl P115Client {
 
     /// Renames `file_id` to `new_name`.
     pub async fn fs_rename(&self, file_id: u64, new_name: &str) -> Result<()> {
-        let form = vec![(format!("files_new_name[{file_id}]"), new_name.to_owned())];
+        let (domain, path, form) = if self.is_openapi() {
+            (
+                ApiDomain::ProApi,
+                "/open/ufile/update",
+                vec![
+                    ("file_id".to_owned(), file_id.to_string()),
+                    ("file_name".to_owned(), new_name.to_owned()),
+                ],
+            )
+        } else {
+            (
+                ApiDomain::WebApi,
+                "/files/batch_rename",
+                vec![(format!("files_new_name[{file_id}]"), new_name.to_owned())],
+            )
+        };
         self.transport
             .execute(RequestSpec {
-                domain: ApiDomain::WebApi,
+                domain,
                 kind: OperationKind::Write,
                 method: Method::POST,
-                path: "/files/batch_rename",
+                path,
                 query: &[],
                 form: Some(&form),
                 user_agent_override: None,
@@ -566,24 +1012,33 @@ impl P115Client {
         Ok(())
     }
 
-    /// Moves `file_ids` to the recycle bin (`/rb/delete`).
+    /// Moves `file_ids` to the recycle bin (`/rb/delete` or `OpenAPI` `/open/ufile/delete`).
     pub async fn fs_delete(&self, file_ids: &[u64]) -> Result<()> {
         if file_ids.is_empty() {
             return Err(P115Error::InvalidInput(
                 "fs_delete requires at least one file ID".to_owned(),
             ));
         }
-        let form: Vec<(String, String)> = file_ids
-            .iter()
-            .enumerate()
-            .map(|(idx, fid)| (format!("fid[{idx}]"), fid.to_string()))
-            .collect();
+        let (domain, path, form) = if self.is_openapi() {
+            (
+                ApiDomain::ProApi,
+                "/open/ufile/delete",
+                vec![("file_ids".to_owned(), join_u64_csv(file_ids))],
+            )
+        } else {
+            let form: Vec<(String, String)> = file_ids
+                .iter()
+                .enumerate()
+                .map(|(idx, fid)| (format!("fid[{idx}]"), fid.to_string()))
+                .collect();
+            (ApiDomain::WebApi, "/rb/delete", form)
+        };
         self.transport
             .execute(RequestSpec {
-                domain: ApiDomain::WebApi,
+                domain,
                 kind: OperationKind::Write,
                 method: Method::POST,
-                path: "/rb/delete",
+                path,
                 query: &[],
                 form: Some(&form),
                 user_agent_override: None,
@@ -949,5 +1404,164 @@ fn parse_life_page(data_opt: Option<&Value>) -> Result<LifePage> {
         events: list,
         next_cursor,
         has_more,
+    })
+}
+
+fn parse_openapi_token_response(body: &Value) -> Result<OpenApiTokenResult> {
+    let data = body.get("data").ok_or_else(|| {
+        P115Error::Transport("missing `data` in OpenAPI token response".to_owned())
+    })?;
+    let access_token = data
+        .get("access_token")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| P115Error::Transport("missing `access_token` in OpenAPI token".to_owned()))?
+        .to_owned();
+    let refresh_token = data
+        .get("refresh_token")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| P115Error::Transport("missing `refresh_token` in OpenAPI token".to_owned()))?
+        .to_owned();
+    let expires_in_sec = data
+        .get("expires_in")
+        .and_then(value_to_u64)
+        .unwrap_or(7_200);
+
+    Ok(OpenApiTokenResult {
+        access_token,
+        refresh_token,
+        expires_in_sec,
+    })
+}
+
+fn join_u64_csv(ids: &[u64]) -> String {
+    ids.iter().map(u64::to_string).collect::<Vec<_>>().join(",")
+}
+
+fn parse_fs_breadcrumbs(body: &Value, cid: u64) -> Vec<FsBreadcrumb> {
+    let mut crumbs = Vec::new();
+    if let Some(arr) = body.get("path").and_then(Value::as_array) {
+        for entry in arr {
+            let entry_cid = entry
+                .get("cid")
+                .or_else(|| entry.get("file_id"))
+                .and_then(value_to_u64);
+            let Some(id) = entry_cid else {
+                continue;
+            };
+            let raw_name = entry
+                .get("name")
+                .or_else(|| entry.get("file_name"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let name = if id == 0 {
+                "根目录".to_owned()
+            } else if raw_name.is_empty() {
+                format!("目录 {id}")
+            } else {
+                raw_name.to_owned()
+            };
+            crumbs.push(FsBreadcrumb { cid: id, name });
+        }
+    }
+
+    if crumbs.is_empty() {
+        crumbs.push(FsBreadcrumb {
+            cid: 0,
+            name: "根目录".to_owned(),
+        });
+        if cid != 0 {
+            crumbs.push(FsBreadcrumb {
+                cid,
+                name: format!("目录 {cid}"),
+            });
+        }
+    } else if crumbs[0].cid != 0 {
+        crumbs.insert(
+            0,
+            FsBreadcrumb {
+                cid: 0,
+                name: "根目录".to_owned(),
+            },
+        );
+    }
+
+    crumbs
+}
+
+fn extract_space_size(space_obj: &Value, key: &str) -> Option<u64> {
+    let entry = space_obj.get(key)?;
+    entry
+        .get("size")
+        .and_then(value_to_u64_lossy)
+        .or_else(|| value_to_u64_lossy(entry))
+}
+
+fn parse_space_info(space_obj: Option<&Value>) -> Result<SpaceInfo> {
+    let space = space_obj.ok_or_else(|| {
+        P115Error::Transport("missing `space_info` in 115 space response".to_owned())
+    })?;
+    let total_bytes = extract_space_size(space, "all_total").unwrap_or(0);
+    let used_bytes = extract_space_size(space, "all_use").unwrap_or(0);
+    let remain_bytes = extract_space_size(space, "all_remain")
+        .unwrap_or_else(|| total_bytes.saturating_sub(used_bytes));
+    Ok(SpaceInfo {
+        total_bytes,
+        used_bytes,
+        remain_bytes,
+    })
+}
+
+fn parse_open_folder_info(val: &Value) -> Option<FsNode> {
+    let file_name = val
+        .get("file_name")
+        .or_else(|| val.get("category_name"))
+        .and_then(Value::as_str)?;
+    let id = val
+        .get("file_id")
+        .or_else(|| val.get("category_id"))
+        .and_then(value_to_u64)?;
+    let parent_id = val
+        .get("parent_id")
+        .or_else(|| val.get("pid"))
+        .and_then(value_to_u64)
+        .unwrap_or(0);
+    let sha1 = val
+        .get("sha1")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let is_dir = val
+        .get("file_category")
+        .and_then(value_to_u64)
+        .map_or_else(|| sha1.is_none(), |fc| fc == 0);
+    let size_bytes = val
+        .get("size_byte")
+        .or_else(|| val.get("size"))
+        .and_then(value_to_u64_lossy)
+        .unwrap_or(0);
+    let pickcode = val
+        .get("pick_code")
+        .or_else(|| val.get("pickcode"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let mtime = val
+        .get("utime")
+        .or_else(|| val.get("ptime"))
+        .and_then(value_to_i64);
+
+    Some(FsNode {
+        id,
+        parent_id,
+        name: file_name.to_owned(),
+        is_dir,
+        size_bytes,
+        pickcode,
+        sha1,
+        mtime,
     })
 }

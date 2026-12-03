@@ -39,6 +39,14 @@ pub enum P115Error {
     #[error("p115 api error (code={code}): {message}")]
     ApiError { code: i64, message: String },
 
+    /// Requested directory does not exist or upstream silently fell back to root (`cid=0`).
+    #[error("p115 directory not found or fell back to root (cid={cid})")]
+    DirectoryNotFound { cid: u64 },
+
+    /// Attempted to move files or directories into the root directory (`cid=0`).
+    #[error("moving entries into 115 root directory (cid=0) is forbidden by safety guardrail")]
+    RootMoveForbidden,
+
     /// Invalid input argument or protocol payload.
     #[error("invalid argument: {0}")]
     InvalidInput(String),

@@ -9,7 +9,8 @@ pub mod transport;
 pub use client::{P115Client, P115ClientBuilder};
 pub use credentials::Credentials;
 pub use models::{
-    DirectUrl, FsFilePage, FsNode, LifeEvent, LifePage, QrLoginResult, QrPollState, QrSession,
-    ShareNode, SharePage, UserInfo,
+    DirectUrl, FsBreadcrumb, FsFilePage, FsNode, LifeEvent, LifePage, OpenApiQrPollState,
+    OpenApiQrSession, OpenApiTokenResult, QrLoginResult, QrPollState, QrSession, ShareNode,
+    SharePage, SpaceInfo, UserInfo,
 };
 pub use transport::ApiDomain;

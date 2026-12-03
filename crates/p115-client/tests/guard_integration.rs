@@ -253,7 +253,7 @@ async fn qr_login_three_step_flow_for_apple_tv() {
     let server = MockServer::start().await;
 
     Mock::given(method("GET"))
-        .and(path("/api/1.0/apple_tv/1.0/token/"))
+        .and(path("/api/1.0/web/1.0/token/"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "state": 1,
             "data": {
@@ -426,4 +426,483 @@ async fn fs_share_and_mkdir_apis_parse_mixed_json_types() {
         .share_receive("sw111", Some("pass"), &[777], new_cid)
         .await
         .expect("share_receive");
+}
+
+#[tokio::test]
+async fn fs_files_rejects_root_fallback_on_mismatched_item_parent() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/files"))
+        .and(query_param("cid", "9999"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "state": true,
+            "count": 2,
+            "data": [
+                { "cid": "55", "pid": "0", "n": "PersonalDocs" },
+                { "fid": "88", "cid": "0", "n": "PrivateTax.pdf", "s": 1024 }
+            ]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let client = P115Client::builder(Credentials::Cookie("UID=1_A1_1; CID=c; SEID=s".into()))
+        .mock_all_domains(server.uri())
+        .build()
+        .expect("client");
+
+    let err = client
+        .fs_files(9999, 0, 50)
+        .await
+        .expect_err("root fallback must be rejected");
+    assert_eq!(err, P115Error::DirectoryNotFound { cid: 9999 });
+}
+
+#[tokio::test]
+async fn fs_files_rejects_root_fallback_on_mismatched_response_cid() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/files"))
+        .and(query_param("cid", "9999"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "state": true,
+            "cid": "0",
+            "count": 0,
+            "data": []
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let client = P115Client::builder(Credentials::Cookie("UID=1_A1_1; CID=c; SEID=s".into()))
+        .mock_all_domains(server.uri())
+        .build()
+        .expect("client");
+
+    let err = client
+        .fs_files(9999, 0, 50)
+        .await
+        .expect_err("top-level cid=0 mismatch must be rejected");
+    assert_eq!(err, P115Error::DirectoryNotFound { cid: 9999 });
+}
+
+#[tokio::test]
+async fn fs_files_truncates_items_when_offset_reaches_or_exceeds_count() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/files"))
+        .and(query_param("cid", "100"))
+        .and(query_param("offset", "10"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "state": true,
+            "cid": "100",
+            "count": 10,
+            "data": [
+                { "fid": "201", "cid": "100", "n": "StalePage1.mkv", "s": 4096 },
+                { "fid": "202", "cid": "100", "n": "StalePage2.mkv", "s": 4096 }
+            ]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let client = P115Client::builder(Credentials::Cookie("UID=1_A1_1; CID=c; SEID=s".into()))
+        .mock_all_domains(server.uri())
+        .build()
+        .expect("client");
+
+    let page = client.fs_files(100, 10, 50).await.expect("truncated ok");
+    assert_eq!(page.count, 10);
+    assert!(page.items.is_empty());
+}
+
+#[tokio::test]
+async fn fs_move_forbids_root_target_zero() {
+    let server = MockServer::start().await;
+
+    // Zero HTTP requests must hit the upstream server when target_cid == 0.
+    Mock::given(method("POST"))
+        .and(path("/files/move"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let client = P115Client::builder(Credentials::Cookie("UID=1_A1_1; CID=c; SEID=s".into()))
+        .mock_all_domains(server.uri())
+        .build()
+        .expect("client");
+
+    let err = client
+        .fs_move(&[42], 0)
+        .await
+        .expect_err("move to root cid 0 must be forbidden");
+    assert_eq!(err, P115Error::RootMoveForbidden);
+}
+
+#[test]
+fn qrcode_api_endpoint_pool_never_rotates_to_hnpassportapi() {
+    let clock = Arc::new(ManualClock::default());
+    let pool = p115_core::EndpointPool::for_class(p115_core::EndpointClass::QrCodeApi, clock);
+    for _ in 0..8 {
+        assert_eq!(pool.select(), "https://qrcodeapi.115.com");
+    }
+}
+
+#[tokio::test]
+async fn openapi_pkce_qr_flow_refresh_and_user_info_work_cleanly() {
+    let server = MockServer::start().await;
+    mount_openapi_mocks(&server).await;
+
+    let anon = P115Client::builder(Credentials::Anonymous)
+        .mock_all_domains(server.uri())
+        .build()
+        .expect("anon client");
+
+    let session = anon
+        .openapi_qr_start("100195125")
+        .await
+        .expect("openapi_qr_start");
+    assert_eq!(session.uid, "open-uid-1");
+    assert_eq!(session.code_verifier.len(), 64);
+
+    let poll = anon
+        .openapi_qr_poll(&session)
+        .await
+        .expect("openapi_qr_poll");
+    let p115_client::OpenApiQrPollState::Confirmed(token) = poll else {
+        panic!("expected Confirmed, got {poll:?}");
+    };
+    assert_eq!(token.access_token, "open-access-1");
+
+    let refreshed = anon
+        .openapi_refresh_token(&token.refresh_token)
+        .await
+        .expect("refresh");
+    assert_eq!(refreshed.access_token, "open-access-2");
+
+    let authed = P115Client::builder(Credentials::OpenApi {
+        access_token: refreshed.access_token,
+        refresh_token: Some(refreshed.refresh_token),
+    })
+    .mock_all_domains(server.uri())
+    .build()
+    .expect("authed client");
+    let info = authed.user_info_open().await.expect("user_info_open");
+    assert_eq!(info.user_id, 998_877);
+    assert_eq!(info.user_name, "OpenApiTester");
+    assert!(info.is_vip);
+}
+
+async fn mount_openapi_mocks(server: &MockServer) {
+    Mock::given(method("POST"))
+        .and(path("/open/authDeviceCode"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "state": 1,
+            "code": 0,
+            "data": {
+                "uid": "open-uid-1",
+                "time": 1_700_000_000_i64,
+                "sign": "open-sign-1",
+                "qrcode": "https://115.com/scan/open-uid-1"
+            }
+        })))
+        .expect(1)
+        .mount(server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/get/status/"))
+        .and(query_param("uid", "open-uid-1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "state": 1,
+            "data": { "status": 2 }
+        })))
+        .expect(1)
+        .mount(server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/open/deviceCodeToToken"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "state": 1,
+            "code": 0,
+            "data": {
+                "access_token": "open-access-1",
+                "refresh_token": "open-refresh-1",
+                "expires_in": 7200
+            }
+        })))
+        .expect(1)
+        .mount(server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/open/refreshToken"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "state": 1,
+            "code": 0,
+            "data": {
+                "access_token": "open-access-2",
+                "refresh_token": "open-refresh-2",
+                "expires_in": 7200
+            }
+        })))
+        .expect(1)
+        .mount(server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/open/user/info"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "state": true,
+            "code": 0,
+            "data": {
+                "user_id": 998_877,
+                "user_name": "OpenApiTester",
+                "vip_info": { "is_vip": 1 }
+            }
+        })))
+        .expect(1)
+        .mount(server)
+        .await;
+}
+
+#[tokio::test]
+async fn qr_poll_uses_long_poll_min_timeout_over_short_default() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/api/1.0/web/1.0/token/"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "state": 1,
+            "data": {
+                "uid": "qr-longpoll-1",
+                "time": 1_700_000_000_i64,
+                "sign": "qr-sign-longpoll",
+                "qrcode": "https://115.com/scan/qr-longpoll-1"
+            }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/get/status/"))
+        .and(query_param("uid", "qr-longpoll-1"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_millis(250))
+                .set_body_json(json!({
+                    "state": 1,
+                    "code": 0,
+                    "message": "",
+                    "data": {}
+                })),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let client = P115Client::builder(Credentials::Anonymous)
+        .timeout(Duration::from_millis(120))
+        .mock_all_domains(server.uri())
+        .build()
+        .expect("client");
+
+    let session = client.qr_start(ClientApp::AppleTv).await.expect("qr_start");
+    let poll = client
+        .qr_poll(&session)
+        .await
+        .expect("qr_poll must wait past 120ms default timeout");
+    assert_eq!(poll, QrPollState::Waiting);
+}
+
+#[tokio::test]
+#[ignore = "live 115 qrcodeapi long-poll smoke test"]
+async fn live_qrcodeapi_start_and_long_poll_waiting() {
+    let client = P115Client::new(Credentials::Anonymous).expect("anonymous client");
+    let session = client
+        .qr_start(ClientApp::AppleTv)
+        .await
+        .expect("live qr_start");
+    let poll = client
+        .qr_poll(&session)
+        .await
+        .expect("live qr_poll must complete ~30s long-poll without 404 or timeout");
+    assert!(matches!(poll, QrPollState::Waiting | QrPollState::Expired));
+}
+
+#[tokio::test]
+async fn cookie_fs_copy_space_info_and_breadcrumbs_work_with_root_zero_guard() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/files"))
+        .and(query_param("cid", "200"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "state": true,
+            "cid": "200",
+            "count": 1,
+            "path": [
+                { "cid": 0, "name": "根目录" },
+                { "cid": "200", "name": "影视库" }
+            ],
+            "data": [
+                { "fid": "999", "cid": "200", "n": "Movie.mkv", "s": "1048576", "pc": "pc1" }
+            ]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/files/index_info"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "state": true,
+            "data": {
+                "space_info": {
+                    "all_total": { "size": 1_099_511_627_776_u64 },
+                    "all_use": { "size": "274877906944" },
+                    "all_remain": { "size": 824_633_720_832_u64 }
+                }
+            }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/files/copy"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "state": true })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let client = P115Client::builder(Credentials::Cookie("UID=1_I2_1; CID=c; SEID=s".into()))
+        .mock_all_domains(server.uri())
+        .build()
+        .expect("client");
+
+    let page = client.fs_files(200, 0, 50).await.expect("fs_files");
+    assert_eq!(page.path.len(), 2);
+    assert_eq!(page.path[1].cid, 200);
+    assert_eq!(page.path[1].name, "影视库");
+
+    let space = client.space_info().await.expect("space_info");
+    assert_eq!(space.total_bytes, 1_099_511_627_776);
+    assert_eq!(space.used_bytes, 274_877_906_944);
+    assert_eq!(space.remain_bytes, 824_633_720_832);
+
+    let err = client
+        .fs_copy(&[999], 0)
+        .await
+        .expect_err("copy to root 0 must fail");
+    assert_eq!(err, P115Error::RootMoveForbidden);
+    client.fs_copy(&[999], 300).await.expect("fs_copy");
+}
+
+#[tokio::test]
+async fn openapi_fs_crud_copy_and_space_info_dispatch_to_proapi() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/open/ufile/files"))
+        .and(query_param("cid", "10"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "state": true,
+            "count": 2,
+            "path": [{ "cid": 0, "name": "" }, { "cid": 10, "name": "剧集" }],
+            "data": [
+                { "fid": "20", "pid": "10", "fc": "0", "fn": "Season 01", "upt": 1_700_000_000 },
+                { "fid": "21", "pid": "10", "fc": "1", "fn": "ep01.mkv", "fs": 2048, "pc": "pc21", "sha1": "AABB" }
+            ]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/open/user/info"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "state": true,
+            "data": {
+                "user_id": 777,
+                "user_name": "OpenCloud",
+                "vip_info": { "is_vip": 1 },
+                "rt_space_info": {
+                    "all_total": { "size": 500_000_u64 },
+                    "all_use": { "size": 125_000_u64 },
+                    "all_remain": { "size": 375_000_u64 }
+                }
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/open/folder/add"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({ "state": true, "data": { "file_id": "444" } })),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/open/ufile/copy"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "state": true })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/open/ufile/move"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "state": true })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/open/ufile/update"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "state": true })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/open/ufile/delete"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "state": true })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let client = P115Client::builder(Credentials::OpenApi {
+        access_token: "open-tok".into(),
+        refresh_token: Some("open-ref".into()),
+    })
+    .mock_all_domains(server.uri())
+    .build()
+    .expect("openapi client");
+
+    let page = client.fs_files(10, 0, 50).await.expect("open fs_files");
+    assert_eq!(page.items.len(), 2);
+    assert!(page.items[0].is_dir);
+    assert_eq!(page.items[1].size_bytes, 2048);
+    assert_eq!(page.path[1].name, "剧集");
+
+    let user = client.user_info().await.expect("open user_info");
+    assert_eq!(user.user_id, 777);
+    let space = client.space_info().await.expect("open space_info");
+    assert_eq!(space.remain_bytes, 375_000);
+
+    let new_id = client.fs_mkdir(10, "Season 02").await.expect("open mkdir");
+    assert_eq!(new_id, 444);
+    client.fs_copy(&[21], 444).await.expect("open copy");
+    client.fs_move(&[21], 444).await.expect("open move");
+    client
+        .fs_rename(21, "ep01-new.mkv")
+        .await
+        .expect("open rename");
+    client.fs_delete(&[21]).await.expect("open delete");
 }
