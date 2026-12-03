@@ -1050,12 +1050,16 @@ impl P115Client {
         Ok(())
     }
 
-    /// Resolves a CDN direct download URL bound to `user_agent` via `/app/chrome/downurl`.
+    /// Resolves a CDN direct download URL bound to `user_agent`.
     ///
-    /// Encrypted requests and responses use the clean-room [`m115`] RSA-1024 + dual-XOR cipher.
-    /// Concurrent requests sharing `(account, pickcode, user_agent)` are coalesced via Singleflight.
+    /// Cookie credentials call `/app/chrome/downurl` with clean-room [`m115`] encryption, while
+    /// `OpenAPI` credentials dispatch to `/open/ufile/downurl`. Concurrent requests sharing
+    /// `(account, pickcode, user_agent)` are coalesced via Singleflight.
     pub async fn download_url(&self, pickcode: &str, user_agent: &str) -> Result<DirectUrl> {
         let pc = PickCode::parse(pickcode)?;
+        if self.is_openapi() {
+            return self.download_url_open(pc.as_str(), user_agent).await;
+        }
         let req_payload = json!({ "pickcode": pc.as_str() }).to_string();
         let key = m115::generate_key();
         let encrypted_data = m115::encode(req_payload.as_bytes(), key)?;
@@ -1098,44 +1102,33 @@ impl P115Client {
             }
         };
 
-        let obj = decoded_map.as_object().ok_or_else(|| {
-            P115Error::Transport("downurl decrypted payload is not a JSON object".to_owned())
+        parse_downurl_entry_map(&decoded_map, pc.as_str(), user_agent, resp.set_cookies)
+    }
+
+    async fn download_url_open(&self, pickcode: &str, user_agent: &str) -> Result<DirectUrl> {
+        let form = vec![("pick_code".to_owned(), pickcode.to_owned())];
+        let coalesce = format!("open_downurl:{pickcode}:{user_agent}");
+
+        let resp = self
+            .transport
+            .execute(RequestSpec {
+                domain: ApiDomain::ProApi,
+                kind: OperationKind::Read,
+                method: Method::POST,
+                path: "/open/ufile/downurl",
+                query: &[],
+                form: Some(&form),
+                user_agent_override: Some(user_agent),
+                coalesce_key: Some(coalesce),
+                include_auth: true,
+                enforce_api_state: true,
+            })
+            .await?;
+
+        let data_field = resp.body.get("data").ok_or_else(|| {
+            P115Error::Transport("missing `data` in OpenAPI downurl response".to_owned())
         })?;
-        let (fid_str, entry) = obj
-            .iter()
-            .next()
-            .ok_or_else(|| P115Error::Transport("downurl returned empty file map".to_owned()))?;
-
-        let file_id = fid_str.parse::<u64>().unwrap_or(0);
-        let file_name = entry
-            .get("file_name")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        let file_size = entry.get("file_size").and_then(value_to_u64).unwrap_or(0);
-        let entry_pickcode = entry
-            .get("pick_code")
-            .or_else(|| entry.get("pickcode"))
-            .and_then(Value::as_str)
-            .unwrap_or(pc.as_str())
-            .to_owned();
-        let url = entry
-            .get("url")
-            .and_then(|u| u.get("url").or(Some(u)))
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| P115Error::Transport("missing CDN `url` in downurl entry".to_owned()))?
-            .to_owned();
-
-        Ok(DirectUrl {
-            file_id,
-            file_name,
-            file_size,
-            pickcode: entry_pickcode,
-            url,
-            user_agent: user_agent.to_owned(),
-            cookies: resp.set_cookies,
-        })
+        parse_downurl_entry_map(data_field, pickcode, user_agent, resp.set_cookies)
     }
 
     /// Reads a directory snapshot page of a 115 share link (used for 0-byte share STRM indexing).
@@ -1563,5 +1556,54 @@ fn parse_open_folder_info(val: &Value) -> Option<FsNode> {
         pickcode,
         sha1,
         mtime,
+    })
+}
+
+fn parse_downurl_entry_map(
+    map_val: &Value,
+    fallback_pickcode: &str,
+    user_agent: &str,
+    cookies: Vec<String>,
+) -> Result<DirectUrl> {
+    let obj = map_val
+        .as_object()
+        .ok_or_else(|| P115Error::Transport("downurl payload is not a JSON object".to_owned()))?;
+    let (fid_str, entry) = obj
+        .iter()
+        .next()
+        .ok_or_else(|| P115Error::Transport("downurl returned empty file map".to_owned()))?;
+
+    let file_id = fid_str.parse::<u64>().unwrap_or(0);
+    let file_name = entry
+        .get("file_name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let file_size = entry
+        .get("file_size")
+        .and_then(value_to_u64_lossy)
+        .unwrap_or(0);
+    let entry_pickcode = entry
+        .get("pick_code")
+        .or_else(|| entry.get("pickcode"))
+        .and_then(Value::as_str)
+        .unwrap_or(fallback_pickcode)
+        .to_owned();
+    let url = entry
+        .get("url")
+        .and_then(|u| u.get("url").or(Some(u)))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| P115Error::Transport("missing CDN `url` in downurl entry".to_owned()))?
+        .to_owned();
+
+    Ok(DirectUrl {
+        file_id,
+        file_name,
+        file_size,
+        pickcode: entry_pickcode,
+        url,
+        user_agent: user_agent.to_owned(),
+        cookies,
     })
 }

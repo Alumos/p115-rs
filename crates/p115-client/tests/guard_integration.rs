@@ -9,7 +9,7 @@ use p115_core::{
     ClientApp, GuardEvent, GuardObserver, GuardPolicy, GuardState, ManualClock, P115Error,
 };
 use serde_json::json;
-use wiremock::matchers::{method, path, query_param};
+use wiremock::matchers::{header, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 #[derive(Default)]
@@ -905,4 +905,44 @@ async fn openapi_fs_crud_copy_and_space_info_dispatch_to_proapi() {
         .await
         .expect("open rename");
     client.fs_delete(&[21]).await.expect("open delete");
+}
+
+#[tokio::test]
+async fn openapi_download_url_dispatches_to_proapi_with_user_agent() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path("/open/ufile/downurl"))
+        .and(header("authorization", "Bearer open-tok"))
+        .and(header("user-agent", "MeridianProbe/1.0"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "state": true,
+            "data": {
+                "21": {
+                    "file_name": "ep01.mkv",
+                    "file_size": 2048,
+                    "pick_code": "pc21open",
+                    "url": { "url": "https://cdn.example/open/ep01.mkv" }
+                }
+            }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let client = P115Client::builder(Credentials::OpenApi {
+        access_token: "open-tok".into(),
+        refresh_token: Some("open-ref".into()),
+    })
+    .mock_all_domains(server.uri())
+    .build()
+    .expect("openapi client");
+
+    let direct = client
+        .download_url("pc21open", "MeridianProbe/1.0")
+        .await
+        .expect("open download_url");
+    assert_eq!(direct.url, "https://cdn.example/open/ep01.mkv");
+    assert_eq!(direct.user_agent, "MeridianProbe/1.0");
+    assert_eq!(direct.file_id, 21);
 }
