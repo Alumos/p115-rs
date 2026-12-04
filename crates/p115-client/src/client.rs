@@ -1261,6 +1261,81 @@ impl P115Client {
         Ok(())
     }
 
+    /// Resolves a CDN direct URL for one file inside a share link **without** saving it to the drive.
+    ///
+    /// Uses the desktop `GET proapi.115.com/os_windows/2.0/share/downurl` endpoint, which does not
+    /// trigger a transfer. The returned URL is pinned to `user_agent` like [`Self::download_url`].
+    pub async fn share_download_url(
+        &self,
+        share_code: &str,
+        receive_code: Option<&str>,
+        file_id: u64,
+        user_agent: &str,
+    ) -> Result<DirectUrl> {
+        if self.is_openapi() {
+            return Err(P115Error::InvalidInput(
+                "115 分享接口需要扫码或 Cookie 登录的账号，OpenAPI 授权账号暂不支持".to_owned(),
+            ));
+        }
+        let query = vec![
+            ("share_code".to_owned(), share_code.to_owned()),
+            (
+                "receive_code".to_owned(),
+                receive_code.unwrap_or("").to_owned(),
+            ),
+            ("file_id".to_owned(), file_id.to_string()),
+        ];
+        let coalesce = format!("share_downurl:{share_code}:{file_id}:{user_agent}");
+        let resp = self
+            .transport
+            .execute(RequestSpec {
+                domain: ApiDomain::ProApi,
+                kind: OperationKind::Read,
+                method: Method::GET,
+                path: "/os_windows/2.0/share/downurl",
+                query: &query,
+                form: None,
+                user_agent_override: Some(user_agent),
+                coalesce_key: Some(coalesce),
+                include_auth: true,
+                enforce_api_state: true,
+            })
+            .await?;
+
+        let data = resp
+            .body
+            .get("data")
+            .filter(|d| d.is_object())
+            .ok_or_else(|| P115Error::ApiError {
+                code: 50015,
+                message: "分享文件不存在、是目录或者不支持此操作".to_owned(),
+            })?;
+        let url = data
+            .get("url")
+            .and_then(|u| u.get("url").or(Some(u)))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| P115Error::ApiError {
+                code: 50015,
+                message: "分享中的目标是目录或暂时无法获取直链".to_owned(),
+            })?
+            .to_owned();
+
+        Ok(DirectUrl {
+            file_id: data.get("fid").and_then(value_to_u64).unwrap_or(file_id),
+            file_name: data
+                .get("fn")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+            file_size: data.get("fs").and_then(value_to_u64).unwrap_or(0),
+            pickcode: String::new(),
+            url,
+            user_agent: user_agent.to_owned(),
+            cookies: resp.set_cookies,
+        })
+    }
+
     /// Queries incremental 115 life-activity events starting from `start_cursor` (`life_list`).
     pub async fn life_list(&self, start_cursor: i64) -> Result<LifePage> {
         let query = vec![("start".to_owned(), start_cursor.to_string())];

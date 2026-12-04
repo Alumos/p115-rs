@@ -948,3 +948,55 @@ async fn openapi_download_url_dispatches_to_proapi_with_user_agent() {
     assert_eq!(direct.user_agent, "MeridianProbe/1.0");
     assert_eq!(direct.file_id, 21);
 }
+
+#[tokio::test]
+async fn share_download_url_resolves_without_receive() {
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/os_windows/2.0/share/downurl"))
+        .and(query_param("share_code", "sw111"))
+        .and(query_param("file_id", "777"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "state": true,
+            "data": {
+                "fid": "777",
+                "fn": "Movie.mkv",
+                "fs": "4096",
+                "url": { "url": "https://cdnfhnfile.115cdn.net/abc/Movie.mkv?t=1" }
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/os_windows/2.0/share/downurl"))
+        .and(query_param("file_id", "888"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "state": true,
+            "data": { "fid": "888", "fn": "Season 1", "fs": "0", "url": false }
+        })))
+        .mount(&server)
+        .await;
+
+    let client = P115Client::builder(Credentials::Cookie("UID=1_A1_1; CID=c; SEID=s".into()))
+        .mock_all_domains(server.uri())
+        .build()
+        .expect("client");
+
+    let direct = client
+        .share_download_url("sw111", Some("pass"), 777, "Infuse/7.0")
+        .await
+        .expect("share direct url");
+    assert_eq!(direct.file_id, 777);
+    assert_eq!(direct.file_name, "Movie.mkv");
+    assert_eq!(direct.file_size, 4096);
+    assert!(direct.url.starts_with("https://"));
+    assert_eq!(direct.user_agent, "Infuse/7.0");
+
+    let err = client
+        .share_download_url("sw111", Some("pass"), 888, "Infuse/7.0")
+        .await
+        .expect_err("directories have no direct url");
+    assert!(matches!(err, P115Error::ApiError { code: 50015, .. }));
+}
