@@ -19,13 +19,18 @@ use sha2::{Digest, Sha256};
 
 use crate::credentials::Credentials;
 use crate::models::{
-    DirectUrl, FsBreadcrumb, FsFilePage, FsNode, LifeEvent, LifePage, OpenApiQrPollState,
-    OpenApiQrSession, OpenApiTokenResult, QrLoginResult, QrPollState, QrSession, RawFsItem,
-    RawOpenFsItem, RawShareItem, ShareNode, SharePage, SpaceInfo, UserInfo, value_to_bool,
-    value_to_i64, value_to_u64, value_to_u64_lossy,
+    DirectUrl, FsBreadcrumb, FsFilePage, FsNode, LifeEvent, LifePage, OfflineAddResult,
+    OfflineTask, OfflineTaskPage, OfflineTaskStatus, OpenApiQrPollState, OpenApiQrSession,
+    OpenApiTokenResult, QrLoginResult, QrPollState, QrSession, RawFsItem, RawOpenFsItem,
+    RawShareItem, ShareNode, SharePage, SpaceInfo, UserInfo, value_to_bool, value_to_i64,
+    value_to_u64, value_to_u64_lossy,
 };
 use crate::transport::{ApiDomain, GuardedTransport, RequestSpec, default_observer};
 
+/// App version the cookie cloud-download (`/lixianssp/`) endpoint expects.
+const CLOUD_DOWNLOAD_APP_VERSION: &str = "36.2.28";
+/// Page size for cookie-account cloud download task lists.
+const OFFLINE_PAGE_SIZE: u32 = 30;
 const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 /// Minimum per-request timeout for `qrcodeapi.115.com/get/status/` (~30s HTTP long-poll).
 const QR_LONG_POLL_MIN_TIMEOUT: Duration = Duration::from_secs(40);
@@ -1389,6 +1394,180 @@ impl P115Client {
         parse_life_page(resp.body.get("data"))
     }
 
+    /// Submits magnet / ed2k / HTTP(S) / FTP links as cloud download (离线下载) tasks
+    /// saving into `save_cid` (`0` keeps 115's default folder).
+    ///
+    /// Each link gets its own result: one rejected link does not fail the others.
+    pub async fn offline_add_urls(
+        &self,
+        urls: &[String],
+        save_cid: u64,
+    ) -> Result<Vec<OfflineAddResult>> {
+        let urls: Vec<&str> = urls
+            .iter()
+            .map(|u| u.trim())
+            .filter(|u| !u.is_empty())
+            .collect();
+        if urls.is_empty() {
+            return Err(P115Error::InvalidInput(
+                "offline_add_urls requires at least one link".to_owned(),
+            ));
+        }
+
+        let body = if self.is_openapi() {
+            let mut form = vec![("urls".to_owned(), urls.join("\n"))];
+            if save_cid != 0 {
+                form.push(("wp_path_id".to_owned(), save_cid.to_string()));
+            }
+            self.transport
+                .execute(RequestSpec {
+                    domain: ApiDomain::ProApi,
+                    kind: OperationKind::Write,
+                    method: Method::POST,
+                    path: "/open/offline/add_task_urls",
+                    query: &[],
+                    form: Some(&form),
+                    user_agent_override: None,
+                    coalesce_key: None,
+                    include_auth: true,
+                    enforce_api_state: false,
+                })
+                .await?
+                .body
+        } else {
+            let mut payload = serde_json::Map::new();
+            for (idx, url) in urls.iter().enumerate() {
+                payload.insert(format!("url[{idx}]"), Value::String((*url).to_owned()));
+            }
+            if save_cid != 0 {
+                payload.insert("wp_path_id".to_owned(), Value::String(save_cid.to_string()));
+            }
+            payload.insert("ac".to_owned(), Value::String("add_task_urls".to_owned()));
+            payload.insert(
+                "app_ver".to_owned(),
+                Value::String(CLOUD_DOWNLOAD_APP_VERSION.to_owned()),
+            );
+            let key = m115::generate_key();
+            let encrypted = m115::encode(Value::Object(payload).to_string().as_bytes(), key)?;
+            let form = vec![("data".to_owned(), encrypted)];
+            let v = CLOUD_DOWNLOAD_APP_VERSION;
+            let user_agent =
+                format!("Mozilla/5.0 115disk/{v} 115Browser/{v} 115wangpan_android/{v}");
+            let mut body = self
+                .transport
+                .execute(RequestSpec {
+                    domain: ApiDomain::CloudDownload,
+                    kind: OperationKind::Write,
+                    method: Method::POST,
+                    path: "/lixianssp/",
+                    query: &[],
+                    form: Some(&form),
+                    user_agent_override: Some(&user_agent),
+                    coalesce_key: None,
+                    include_auth: true,
+                    enforce_api_state: false,
+                })
+                .await?
+                .body;
+            if let Some(Value::String(b64)) = body.get("data")
+                && let Ok(plain) = m115::decode(b64, key)
+                && let Ok(decoded) = serde_json::from_slice::<Value>(&plain)
+            {
+                body["data"] = decoded;
+            }
+            body
+        };
+
+        parse_offline_add(&body, &urls)
+    }
+
+    /// Lists cloud download tasks, newest first. `page` starts at 1.
+    pub async fn offline_tasks(&self, page: u32) -> Result<OfflineTaskPage> {
+        let page = page.max(1);
+        let (domain, path, query) = if self.is_openapi() {
+            (
+                ApiDomain::ProApi,
+                "/open/offline/get_task_list",
+                vec![("page".to_owned(), page.to_string())],
+            )
+        } else {
+            (
+                ApiDomain::CloudDownload,
+                "/web/",
+                vec![
+                    ("ac".to_owned(), "task_lists".to_owned()),
+                    ("page".to_owned(), page.to_string()),
+                    ("page_size".to_owned(), OFFLINE_PAGE_SIZE.to_string()),
+                ],
+            )
+        };
+        let resp = self
+            .transport
+            .execute(RequestSpec {
+                domain,
+                kind: OperationKind::Read,
+                method: Method::GET,
+                path,
+                query: &query,
+                form: None,
+                user_agent_override: None,
+                coalesce_key: None,
+                include_auth: true,
+                enforce_api_state: true,
+            })
+            .await?;
+        Ok(parse_offline_page(&resp.body, page))
+    }
+
+    /// Removes cloud download tasks; with `delete_files` also the files they produced.
+    pub async fn offline_delete(&self, info_hashes: &[String], delete_files: bool) -> Result<()> {
+        if info_hashes.is_empty() {
+            return Err(P115Error::InvalidInput(
+                "offline_delete requires at least one info_hash".to_owned(),
+            ));
+        }
+        let flag = if delete_files { "1" } else { "0" };
+        let mut requests: Vec<FormRequest<'_>> = Vec::new();
+        if self.is_openapi() {
+            for hash in info_hashes {
+                requests.push((
+                    ApiDomain::ProApi,
+                    "/open/offline/del_task",
+                    vec![
+                        ("info_hash".to_owned(), hash.clone()),
+                        ("del_source_file".to_owned(), flag.to_owned()),
+                    ],
+                ));
+            }
+        } else {
+            let mut form = vec![
+                ("ac".to_owned(), "task_del".to_owned()),
+                ("flag".to_owned(), flag.to_owned()),
+            ];
+            for (idx, hash) in info_hashes.iter().enumerate() {
+                form.push((format!("hash[{idx}]"), hash.clone()));
+            }
+            requests.push((ApiDomain::CloudDownload, "/web/", form));
+        }
+        for (domain, path, form) in requests {
+            self.transport
+                .execute(RequestSpec {
+                    domain,
+                    kind: OperationKind::Write,
+                    method: Method::POST,
+                    path,
+                    query: &[],
+                    form: Some(&form),
+                    user_agent_override: None,
+                    coalesce_key: None,
+                    include_auth: true,
+                    enforce_api_state: true,
+                })
+                .await?;
+        }
+        Ok(())
+    }
+
     /// Escape-hatch request through the full 7-stage guarded pipeline for uncovered 115 endpoints.
     pub async fn raw_request(
         &self,
@@ -1415,6 +1594,140 @@ impl P115Client {
             })
             .await?;
         Ok(resp.body)
+    }
+}
+
+/// Domain, path and form of one write request.
+type FormRequest<'a> = (ApiDomain, &'a str, Vec<(String, String)>);
+
+/// 115 rejects a link already in the task list with this code.
+const OFFLINE_TASK_EXISTS: i64 = 10008;
+
+fn first_str<'a>(val: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter()
+        .filter_map(|k| val.get(*k).and_then(Value::as_str))
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+}
+
+fn first_i64(val: &Value, keys: &[&str]) -> Option<i64> {
+    keys.iter().find_map(|k| val.get(*k).and_then(value_to_i64))
+}
+
+fn parse_offline_add(body: &Value, urls: &[&str]) -> Result<Vec<OfflineAddResult>> {
+    let state = body.get("state").and_then(value_to_bool);
+    let error_keys = ["error_msg", "message", "error", "msg", "errmsg"];
+    let data = body.get("data").unwrap_or(&Value::Null);
+    let items: Vec<&Value> = match data {
+        Value::Array(list) => list.iter().collect(),
+        Value::Object(obj) => match obj.get("result").or_else(|| obj.get("list")) {
+            Some(Value::Array(list)) => list.iter().collect(),
+            _ if obj.contains_key("info_hash") => vec![data],
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
+    };
+
+    if items.is_empty() {
+        if state == Some(false) {
+            let code = first_i64(body, &["errcode", "errno", "code"]).unwrap_or(0);
+            let message =
+                first_str(body, &error_keys).unwrap_or("115 refused the cloud download links");
+            if code != OFFLINE_TASK_EXISTS {
+                return Err(P115Error::ApiError {
+                    code,
+                    message: message.to_owned(),
+                });
+            }
+        }
+        return Ok(urls
+            .iter()
+            .map(|u| OfflineAddResult {
+                url: (*u).to_owned(),
+                info_hash: None,
+                accepted: true,
+                message: None,
+            })
+            .collect());
+    }
+
+    Ok(items
+        .into_iter()
+        .enumerate()
+        .map(|(idx, item)| {
+            let code = first_i64(item, &["errcode", "errno", "code"]).unwrap_or(0);
+            let ok = item
+                .get("state")
+                .and_then(value_to_bool)
+                .unwrap_or(code == 0);
+            OfflineAddResult {
+                url: first_str(item, &["url"])
+                    .or_else(|| urls.get(idx).copied())
+                    .unwrap_or_default()
+                    .to_owned(),
+                info_hash: first_str(item, &["info_hash"]).map(str::to_ascii_lowercase),
+                accepted: ok || code == OFFLINE_TASK_EXISTS,
+                message: first_str(item, &error_keys).map(str::to_owned),
+            }
+        })
+        .collect())
+}
+
+fn parse_offline_task(item: &Value) -> Option<OfflineTask> {
+    let info_hash = first_str(item, &["info_hash"])?.to_ascii_lowercase();
+    let percent = item
+        .get("percentDone")
+        .or_else(|| item.get("percent_done"))
+        .and_then(|v| v.as_f64().or_else(|| v.as_str()?.trim().parse().ok()))
+        .unwrap_or(0.0);
+    Some(OfflineTask {
+        name: first_str(item, &["name"]).unwrap_or_default().to_owned(),
+        size_bytes: item.get("size").and_then(value_to_u64_lossy).unwrap_or(0),
+        status: OfflineTaskStatus::from_code(first_i64(item, &["status"]).unwrap_or(0)),
+        percent_done: percent.clamp(0.0, 100.0),
+        file_id: item
+            .get("file_id")
+            .and_then(value_to_u64)
+            .filter(|id| *id != 0),
+        save_cid: item.get("wp_path_id").and_then(value_to_u64),
+        url: first_str(item, &["url"]).map(str::to_owned),
+        added_at: first_i64(item, &["add_time"]),
+        updated_at: first_i64(item, &["last_update"]),
+        info_hash,
+    })
+}
+
+fn parse_offline_page(body: &Value, requested_page: u32) -> OfflineTaskPage {
+    let root = match body.get("data") {
+        Some(data @ Value::Object(_)) => data,
+        _ => body,
+    };
+    let tasks: Vec<OfflineTask> = root
+        .get("tasks")
+        .and_then(Value::as_array)
+        .map(|list| list.iter().filter_map(parse_offline_task).collect())
+        .unwrap_or_default();
+    let count = root
+        .get("count")
+        .and_then(value_to_u64)
+        .unwrap_or(tasks.len() as u64);
+    let page_count = root
+        .get("page_count")
+        .and_then(value_to_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .unwrap_or_else(|| {
+            u32::try_from(count.div_ceil(u64::from(OFFLINE_PAGE_SIZE))).unwrap_or(u32::MAX)
+        });
+    let page = root
+        .get("page")
+        .and_then(value_to_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .unwrap_or(requested_page);
+    OfflineTaskPage {
+        tasks,
+        page,
+        page_count,
+        count,
     }
 }
 

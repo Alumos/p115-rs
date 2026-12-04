@@ -308,6 +308,65 @@ impl RawShareItem {
     }
 }
 
+/// State of a 115 cloud download (离线下载) task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OfflineTaskStatus {
+    Failed,
+    Waiting,
+    Downloading,
+    Done,
+}
+
+impl OfflineTaskStatus {
+    /// Maps 115's `status` code: `-1` failed, `0` queued, `1` downloading, `2` done.
+    #[must_use]
+    pub fn from_code(code: i64) -> Self {
+        match code {
+            2 => Self::Done,
+            1 => Self::Downloading,
+            c if c < 0 => Self::Failed,
+            _ => Self::Waiting,
+        }
+    }
+}
+
+/// One cloud download task, from [`crate::P115Client::offline_tasks`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct OfflineTask {
+    pub info_hash: String,
+    pub name: String,
+    pub size_bytes: u64,
+    pub status: OfflineTaskStatus,
+    /// Progress, 0–100.
+    pub percent_done: f64,
+    /// File or folder the task produced, once 115 created it.
+    pub file_id: Option<u64>,
+    /// Folder the task saves into.
+    pub save_cid: Option<u64>,
+    pub url: Option<String>,
+    pub added_at: Option<i64>,
+    pub updated_at: Option<i64>,
+}
+
+/// One page of cloud download tasks, newest first.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OfflineTaskPage {
+    pub tasks: Vec<OfflineTask>,
+    pub page: u32,
+    pub page_count: u32,
+    pub count: u64,
+}
+
+/// Outcome of submitting one link with [`crate::P115Client::offline_add_urls`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OfflineAddResult {
+    pub url: String,
+    pub info_hash: Option<String>,
+    /// Accepted, or already present in the task list.
+    pub accepted: bool,
+    pub message: Option<String>,
+}
+
 pub(crate) fn value_to_u64(val: &serde_json::Value) -> Option<u64> {
     match val {
         serde_json::Value::Number(n) => n.as_u64(),

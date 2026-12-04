@@ -1000,3 +1000,183 @@ async fn share_download_url_resolves_without_receive() {
         .expect_err("directories have no direct url");
     assert!(matches!(err, P115Error::ApiError { code: 50015, .. }));
 }
+
+#[tokio::test]
+async fn offline_download_openapi_add_list_delete() {
+    use wiremock::matchers::body_string_contains;
+    let server = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path("/open/offline/add_task_urls"))
+        .and(body_string_contains("wp_path_id=4242"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "state": true,
+            "data": [
+                { "state": true, "code": 0, "message": "", "info_hash": "ABCDEF", "url": "magnet:?xt=urn:btih:abcdef" },
+                { "state": false, "code": 10008, "message": "任务已存在", "info_hash": "123456", "url": "magnet:?xt=urn:btih:123456" },
+                { "state": false, "code": 10004, "message": "链接无效", "info_hash": "", "url": "bogus://x" }
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/open/offline/get_task_list"))
+        .and(query_param("page", "1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "state": true,
+            "data": {
+                "page": 1, "page_count": 1, "count": 2,
+                "tasks": [
+                    { "info_hash": "abcdef", "name": "Show.S01", "size": "1073741824", "status": 2,
+                      "percentDone": 100, "file_id": "9001", "wp_path_id": "4242",
+                      "url": "magnet:?xt=urn:btih:abcdef", "add_time": 1_700_000_000_i64, "last_update": 1_700_000_100_i64 },
+                    { "info_hash": "123456", "name": "Movie", "size": 0, "status": 1,
+                      "percentDone": "37.5", "file_id": "", "wp_path_id": 4242 }
+                ]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/open/offline/del_task"))
+        .and(body_string_contains("info_hash=abcdef"))
+        .and(body_string_contains("del_source_file=0"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "state": true })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let client = P115Client::builder(Credentials::OpenApi {
+        access_token: "tok".into(),
+        refresh_token: None,
+    })
+    .mock_all_domains(server.uri())
+    .build()
+    .expect("client");
+
+    let added = client
+        .offline_add_urls(
+            &[
+                "magnet:?xt=urn:btih:abcdef".to_owned(),
+                " magnet:?xt=urn:btih:123456 ".to_owned(),
+                "bogus://x".to_owned(),
+            ],
+            4242,
+        )
+        .await
+        .expect("offline_add_urls");
+    assert_eq!(added.len(), 3);
+    assert!(added[0].accepted);
+    assert_eq!(added[0].info_hash.as_deref(), Some("abcdef"));
+    assert!(added[1].accepted, "an existing task counts as accepted");
+    assert!(!added[2].accepted);
+    assert_eq!(added[2].message.as_deref(), Some("链接无效"));
+    assert_eq!(added[2].info_hash, None);
+
+    let page = client.offline_tasks(1).await.expect("offline_tasks");
+    assert_eq!(page.count, 2);
+    assert_eq!(page.tasks[0].status, p115_client::OfflineTaskStatus::Done);
+    assert_eq!(page.tasks[0].file_id, Some(9001));
+    assert_eq!(page.tasks[0].size_bytes, 1_073_741_824);
+    assert_eq!(
+        page.tasks[1].status,
+        p115_client::OfflineTaskStatus::Downloading
+    );
+    assert!((page.tasks[1].percent_done - 37.5).abs() < f64::EPSILON);
+    assert_eq!(page.tasks[1].file_id, None);
+    assert_eq!(page.tasks[1].save_cid, Some(4242));
+
+    client
+        .offline_delete(&["abcdef".to_owned()], false)
+        .await
+        .expect("offline_delete");
+}
+
+#[tokio::test]
+async fn offline_download_cookie_routes_use_clouddownload() {
+    use wiremock::matchers::body_string_contains;
+    let server = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path("/lixianssp/"))
+        .and(body_string_contains("data="))
+        .and(header(
+            "user-agent",
+            "Mozilla/5.0 115disk/36.2.28 115Browser/36.2.28 115wangpan_android/36.2.28",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "state": true,
+            "data": { "result": [ { "state": true, "info_hash": "FEED", "url": "magnet:?xt=urn:btih:feed" } ] }
+        })))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/web/"))
+        .and(query_param("ac", "task_lists"))
+        .and(query_param("page", "2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "state": true,
+            "page": 2, "count": 31,
+            "tasks": [ { "info_hash": "feed", "name": "Doc", "size": 10, "status": -1, "percentDone": 0 } ]
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/web/"))
+        .and(body_string_contains("ac=task_del"))
+        .and(body_string_contains("hash%5B0%5D=feed"))
+        .and(body_string_contains("flag=1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "state": true })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/lixianssp/"))
+        .and(body_string_contains("data="))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "state": false, "errcode": 10010, "error_msg": "离线配额已用完"
+        })))
+        .mount(&server)
+        .await;
+
+    let client = P115Client::builder(Credentials::Cookie("UID=1_A1_1; CID=c; SEID=s".into()))
+        .mock_all_domains(server.uri())
+        .build()
+        .expect("client");
+
+    let added = client
+        .offline_add_urls(&["magnet:?xt=urn:btih:feed".to_owned()], 0)
+        .await
+        .expect("offline_add_urls");
+    assert_eq!(added[0].info_hash.as_deref(), Some("feed"));
+    assert!(added[0].accepted);
+
+    let page = client.offline_tasks(2).await.expect("offline_tasks");
+    assert_eq!(page.page, 2);
+    assert_eq!(page.page_count, 2);
+    assert_eq!(page.tasks[0].status, p115_client::OfflineTaskStatus::Failed);
+
+    client
+        .offline_delete(&["feed".to_owned()], true)
+        .await
+        .expect("offline_delete");
+
+    let err = client
+        .offline_add_urls(&["magnet:?xt=urn:btih:feed".to_owned()], 0)
+        .await
+        .expect_err("quota error");
+    assert!(
+        matches!(err, P115Error::ApiError { code: 10010, .. }),
+        "{err:?}"
+    );
+
+    let empty = client.offline_add_urls(&["  ".to_owned()], 0).await;
+    assert!(matches!(empty, Err(P115Error::InvalidInput(_))));
+}
