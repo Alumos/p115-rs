@@ -385,6 +385,7 @@ async fn fs_share_and_mkdir_apis_parse_mixed_json_types() {
             "state": true,
             "data": {
                 "count": 1,
+                "shareinfo": { "share_title": "零字节测试分享" },
                 "list": [
                     { "fid": "777", "pid": "0", "n": "ZeroByte.mkv", "s": 1234 }
                 ]
@@ -421,6 +422,7 @@ async fn fs_share_and_mkdir_apis_parse_mixed_json_types() {
         .expect("share_snap");
     assert_eq!(snap.items.len(), 1);
     assert_eq!(snap.items[0].name, "ZeroByte.mkv");
+    assert_eq!(snap.title.as_deref(), Some("零字节测试分享"));
 
     client
         .share_receive("sw111", Some("pass"), &[777], new_cid)

@@ -4,6 +4,7 @@
 pub mod client;
 pub mod credentials;
 pub mod models;
+pub mod share_link;
 pub mod transport;
 
 pub use client::{P115Client, P115ClientBuilder};
@@ -13,4 +14,5 @@ pub use models::{
     OpenApiQrSession, OpenApiTokenResult, QrLoginResult, QrPollState, QrSession, ShareNode,
     SharePage, SpaceInfo, UserInfo,
 };
+pub use share_link::{ShareLink, parse_share_link};
 pub use transport::ApiDomain;

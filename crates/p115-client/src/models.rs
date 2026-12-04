@@ -159,6 +159,8 @@ pub struct ShareNode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SharePage {
     pub share_code: String,
+    /// Share title from `data.shareinfo.share_title` when 115 provides it.
+    pub title: Option<String>,
     pub cid: u64,
     pub offset: u64,
     pub limit: u32,

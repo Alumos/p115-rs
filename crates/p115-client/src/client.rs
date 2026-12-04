@@ -1140,6 +1140,11 @@ impl P115Client {
         offset: u64,
         limit: u32,
     ) -> Result<SharePage> {
+        if self.is_openapi() {
+            return Err(P115Error::InvalidInput(
+                "115 分享接口需要扫码或 Cookie 登录的账号，OpenAPI 授权账号暂不支持".to_owned(),
+            ));
+        }
         let effective_limit = limit.clamp(1, 1000);
         let query = vec![
             ("share_code".to_owned(), share_code.to_owned()),
@@ -1187,8 +1192,17 @@ impl P115Client {
             .filter_map(|raw| raw.into_share_node(cid))
             .collect();
 
+        let title = data
+            .get("shareinfo")
+            .and_then(|info| info.get("share_title"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned);
+
         Ok(SharePage {
             share_code: share_code.to_owned(),
+            title,
             cid,
             offset,
             limit: effective_limit,
@@ -1205,6 +1219,11 @@ impl P115Client {
         file_ids: &[u64],
         target_cid: u64,
     ) -> Result<()> {
+        if self.is_openapi() {
+            return Err(P115Error::InvalidInput(
+                "115 分享接口需要扫码或 Cookie 登录的账号，OpenAPI 授权账号暂不支持".to_owned(),
+            ));
+        }
         if file_ids.is_empty() {
             return Err(P115Error::InvalidInput(
                 "share_receive requires at least one file ID".to_owned(),
