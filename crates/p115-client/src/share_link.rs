@@ -38,7 +38,7 @@ pub fn parse_share_link(input: &str) -> Option<ShareLink> {
         return None;
     }
     let receive_code = match pass {
-        Some(p) if is_receive_code(p) => Some(p.to_ascii_lowercase()),
+        Some(p) if is_receive_code(p) => Some(p.to_owned()),
         Some(_) => return None,
         None => None,
     };
@@ -83,8 +83,7 @@ fn parse_from_url(text: &str) -> Option<ShareLink> {
         .or_else(|| inline_pass.map(str::to_owned))
         .or_else(|| url.fragment().and_then(code_after_label))
         .or_else(|| code_after_label(&text[start + raw_url.len()..]))
-        .filter(|p| is_receive_code(p))
-        .map(|p| p.to_ascii_lowercase());
+        .filter(|p| is_receive_code(p));
 
     Some(ShareLink {
         share_code: code.to_ascii_lowercase(),
@@ -137,7 +136,7 @@ mod tests {
         );
         assert_eq!(
             parse_share_link("https://115cdn.com/s/swzq1234ab?password=Q9x2#"),
-            link("swzq1234ab", Some("q9x2"))
+            link("swzq1234ab", Some("Q9x2"))
         );
         assert_eq!(
             parse_share_link("https://share.115.com/sw3abcd12x?password=ab12"),
@@ -146,6 +145,11 @@ mod tests {
         assert_eq!(
             parse_share_link("https://anxia.com/s/sw3abcd12x"),
             link("sw3abcd12x", None)
+        );
+        // 115 receive codes are case-sensitive: `ADSB` and `adsb` are different codes.
+        assert_eq!(
+            parse_share_link("https://115cdn.com/s/swhabc12xy?password=ADSB"),
+            link("swhabc12xy", Some("ADSB"))
         );
     }
 
@@ -167,7 +171,7 @@ mod tests {
         let msg = "链接：https://115cdn.com/s/swzq1234ab 访问码：k7m2\n复制这段内容打开115App";
         assert_eq!(parse_share_link(msg), link("swzq1234ab", Some("k7m2")));
         let hash = "https://115cdn.com/s/swzq1234ab?#\n提取码: Z1z1";
-        assert_eq!(parse_share_link(hash), link("swzq1234ab", Some("z1z1")));
+        assert_eq!(parse_share_link(hash), link("swzq1234ab", Some("Z1z1")));
     }
 
     #[test]

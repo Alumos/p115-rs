@@ -1161,7 +1161,12 @@ impl P115Client {
             ("offset".to_owned(), offset.to_string()),
             ("limit".to_owned(), effective_limit.to_string()),
         ];
-        let coalesce = format!("share_snap:{share_code}:{cid}:{offset}:{effective_limit}");
+        // The receive code is part of the key: a request with a wrong code must not be
+        // answered from a just-finished request that used the right one, or vice versa.
+        let coalesce = format!(
+            "share_snap:{share_code}:{}:{cid}:{offset}:{effective_limit}",
+            receive_code.unwrap_or("")
+        );
         let resp = self
             .transport
             .execute(RequestSpec {
@@ -1290,7 +1295,10 @@ impl P115Client {
             ),
             ("file_id".to_owned(), file_id.to_string()),
         ];
-        let coalesce = format!("share_downurl:{share_code}:{file_id}:{user_agent}");
+        let coalesce = format!(
+            "share_downurl:{share_code}:{}:{file_id}:{user_agent}",
+            receive_code.unwrap_or("")
+        );
         let resp = self
             .transport
             .execute(RequestSpec {
