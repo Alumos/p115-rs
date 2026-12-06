@@ -48,6 +48,15 @@ impl Credentials {
         }
     }
 
+    /// The optional refresh token belonging to the current `OpenAPI` authorization.
+    #[must_use]
+    pub fn refresh_token(&self) -> Option<&str> {
+        match self {
+            Self::OpenApi { refresh_token, .. } => refresh_token.as_deref(),
+            _ => None,
+        }
+    }
+
     /// Extracts the numeric 115 user ID from `UID=<id>_...` in Cookie credentials, if present.
     #[must_use]
     pub fn user_id(&self) -> Option<u64> {

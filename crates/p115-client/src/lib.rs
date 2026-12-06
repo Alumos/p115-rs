@@ -12,8 +12,9 @@ pub use credentials::Credentials;
 pub use models::{
     DirectUrl, FsBreadcrumb, FsFilePage, FsNode, LifeEvent, LifePage, OfflineAddResult,
     OfflineTask, OfflineTaskPage, OfflineTaskStatus, OpenApiQrPollState, OpenApiQrSession,
-    OpenApiTokenResult, QrLoginResult, QrPollState, QrSession, ShareNode, SharePage, SpaceInfo,
+    OpenApiTokenResult, OssUploadTicket, QrLoginResult, QrPollState, QrSession, ShareNode,
+    SharePage, SpaceInfo, UploadCallback, UploadInitOutcome, UploadInitRequest, UploadStsToken,
     UserInfo,
 };
 pub use share_link::{ShareLink, parse_share_link};
-pub use transport::ApiDomain;
+pub use transport::{ApiDomain, TokenRefreshObserver};

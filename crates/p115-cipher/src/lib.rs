@@ -7,6 +7,7 @@
 pub mod digest;
 pub mod ec115;
 pub mod m115;
+pub mod oss;
 pub mod pickcode;
 
 pub use digest::{
@@ -14,4 +15,5 @@ pub use digest::{
 };
 pub use ec115::EcdhCipher;
 pub use m115::M115Key;
+pub use oss::{hmac_sha1, oss_v1_authorization};
 pub use pickcode::{PickCode, base36_decode, base36_encode, is_valid_pickcode};

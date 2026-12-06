@@ -9,6 +9,7 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
+async-trait.workspace = true
 base64.workspace = true
 p115-cipher.workspace = true
 p115-core.workspace = true
@@ -22,7 +23,6 @@ tracing.workspace = true
 url.workspace = true
 
 [dev-dependencies]
-async-trait.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 wiremock.workspace = true
 

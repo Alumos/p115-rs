@@ -1,8 +1,9 @@
 //! 7-stage guarded HTTP transport pipeline protecting 115 Cloud endpoints.
 
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+use async_trait::async_trait;
 use p115_core::{
     AdaptiveRateLimiter, CircuitBreaker, Clock, EndpointClass, EndpointPool, GuardEvent,
     GuardObserver, GuardPolicy, GuardState, OperationKind, P115Error, Result, Singleflight,
@@ -10,11 +11,13 @@ use p115_core::{
 use reqwest::Method;
 use reqwest::header::{COOKIE, HeaderMap, HeaderName, HeaderValue, SET_COOKIE, USER_AGENT};
 use serde_json::Value;
+use tokio::sync::Mutex;
 use tracing::{debug, warn};
 use url::Url;
 
+use crate::client::parse_openapi_token_response;
 use crate::credentials::Credentials;
-use crate::models::{value_to_bool, value_to_i64};
+use crate::models::{OpenApiTokenResult, value_to_bool, value_to_i64};
 
 /// Logical 115 API host families routed through independent health-scored pools.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -47,10 +50,28 @@ pub(crate) struct RequestSpec<'a> {
     pub enforce_api_state: bool,
 }
 
+/// Receives rotated tokens for the same `OpenAPI` grant before the failed request is retried.
+#[async_trait]
+pub trait TokenRefreshObserver: Send + Sync {
+    async fn on_token_refreshed(&self, token: &OpenApiTokenResult);
+}
+
+const OPENAPI_ACCESS_EXPIRED: i64 = 40_140_125;
+const REFRESH_PATH: &str = "/open/refreshToken";
+
+const fn terminal_refresh_code(code: i64) -> bool {
+    matches!(
+        code,
+        40_140_114 | 40_140_115 | 40_140_116 | 40_140_119 | 40_140_120 | 40_140_137
+    )
+}
+
 pub(crate) struct GuardedTransport {
     http: reqwest::Client,
     default_timeout: Duration,
-    credentials: Credentials,
+    credentials: RwLock<Credentials>,
+    refresh_lock: Mutex<()>,
+    token_refresh_observer: Option<Arc<dyn TokenRefreshObserver>>,
     default_user_agent: String,
     singleflight: Singleflight<TransportResponse>,
     circuit_breaker: CircuitBreaker,
@@ -71,6 +92,7 @@ impl GuardedTransport {
         policy: &GuardPolicy,
         clock: &Arc<dyn Clock>,
         observer: &Arc<dyn GuardObserver>,
+        token_refresh_observer: Option<Arc<dyn TokenRefreshObserver>>,
         timeout: Duration,
         default_user_agent: String,
         web_pool: Option<EndpointPool>,
@@ -98,7 +120,9 @@ impl GuardedTransport {
         Ok(Self {
             http,
             default_timeout: timeout,
-            credentials,
+            credentials: RwLock::new(credentials),
+            refresh_lock: Mutex::new(()),
+            token_refresh_observer,
             default_user_agent,
             singleflight,
             circuit_breaker,
@@ -129,8 +153,28 @@ impl GuardedTransport {
         })
     }
 
-    pub(crate) fn credentials(&self) -> &Credentials {
-        &self.credentials
+    pub(crate) fn credentials(&self) -> Credentials {
+        self.credentials
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(crate) fn is_openapi(&self) -> bool {
+        matches!(
+            *self
+                .credentials
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            Credentials::OpenApi { .. }
+        )
+    }
+
+    fn set_credentials(&self, credentials: Credentials) {
+        *self
+            .credentials
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = credentials;
     }
 
     pub(crate) fn guard_state(&self) -> GuardState {
@@ -166,7 +210,7 @@ impl GuardedTransport {
         if spec.kind == OperationKind::Read
             && let Some(raw_key) = spec.coalesce_key.as_ref()
         {
-            let scoped_key = format!("{}|{}", self.credentials.account_cache_tag(), raw_key);
+            let scoped_key = format!("{}|{}", self.credentials().account_cache_tag(), raw_key);
             return self
                 .singleflight
                 .execute(scoped_key, || self.execute_uncached(&spec, min_timeout))
@@ -180,6 +224,91 @@ impl GuardedTransport {
         spec: &RequestSpec<'_>,
         min_timeout: Option<Duration>,
     ) -> Result<TransportResponse> {
+        let initial = self.credentials();
+        let result = self.execute_once(spec, min_timeout, &initial).await;
+        if !spec.include_auth
+            || !matches!(
+                result,
+                Err(P115Error::SessionExpired {
+                    code: Some(OPENAPI_ACCESS_EXPIRED),
+                    ..
+                })
+            )
+            || initial.refresh_token().is_none()
+        {
+            return result;
+        }
+
+        let guard = self.refresh_lock.lock().await;
+        let current = self.credentials();
+        let refreshed = if current.bearer_token() != initial.bearer_token() {
+            current
+        } else if let Some(refresh_token) = current.refresh_token() {
+            self.rotate_openapi_credentials(&current, refresh_token)
+                .await?
+        } else {
+            return result;
+        };
+        drop(guard);
+        self.execute_once(spec, min_timeout, &refreshed).await
+    }
+
+    async fn rotate_openapi_credentials(
+        &self,
+        current: &Credentials,
+        refresh_token: &str,
+    ) -> Result<Credentials> {
+        let data = [("refresh_token".to_owned(), refresh_token.to_owned())];
+        let spec = RequestSpec {
+            domain: ApiDomain::QrCodeApi,
+            kind: OperationKind::Write,
+            method: Method::POST,
+            path: REFRESH_PATH,
+            query: &[],
+            form: Some(&data),
+            user_agent_override: None,
+            coalesce_key: None,
+            include_auth: false,
+            enforce_api_state: true,
+        };
+        let response = match self
+            .execute_once(&spec, None, &Credentials::Anonymous)
+            .await
+        {
+            Ok(response) => response,
+            Err(err) => {
+                if let P115Error::SessionExpired {
+                    code: Some(code), ..
+                } = err
+                    && terminal_refresh_code(code)
+                    && let Some(access_token) = current.bearer_token()
+                {
+                    self.set_credentials(Credentials::OpenApi {
+                        access_token: access_token.to_owned(),
+                        refresh_token: None,
+                    });
+                }
+                return Err(err);
+            }
+        };
+        let token = parse_openapi_token_response(&response.body)?;
+        let new = Credentials::OpenApi {
+            access_token: token.access_token.clone(),
+            refresh_token: Some(token.refresh_token.clone()),
+        };
+        self.set_credentials(new.clone());
+        if let Some(observer) = &self.token_refresh_observer {
+            observer.on_token_refreshed(&token).await;
+        }
+        Ok(new)
+    }
+
+    async fn execute_once(
+        &self,
+        spec: &RequestSpec<'_>,
+        min_timeout: Option<Duration>,
+        credentials: &Credentials,
+    ) -> Result<TransportResponse> {
         // Stage 2: Circuit-breaker gate
         let permit = self.circuit_breaker.before_request().await?;
 
@@ -192,7 +321,7 @@ impl GuardedTransport {
         let url = build_url(&base_url, spec.path, spec.query)?;
 
         // Stage 5: Reqwest execution over rustls
-        let headers = match self.build_headers(spec) {
+        let headers = match self.build_headers(spec, credentials) {
             Ok(h) => h,
             Err(err) => {
                 self.circuit_breaker.record_transport_abort(permit);
@@ -218,11 +347,17 @@ impl GuardedTransport {
             }
         };
 
-        self.classify_response(resp, spec, pool, &base_url, permit)
+        let openapi = (spec.include_auth && credentials.bearer_token().is_some())
+            || (spec.domain == ApiDomain::QrCodeApi && spec.path == REFRESH_PATH);
+        self.classify_response(resp, spec, pool, &base_url, permit, openapi)
             .await
     }
 
-    fn build_headers(&self, spec: &RequestSpec<'_>) -> Result<HeaderMap> {
+    fn build_headers(
+        &self,
+        spec: &RequestSpec<'_>,
+        credentials: &Credentials,
+    ) -> Result<HeaderMap> {
         let mut headers = HeaderMap::new();
         let ua = spec
             .user_agent_override
@@ -234,7 +369,7 @@ impl GuardedTransport {
         }
 
         if spec.include_auth {
-            match &self.credentials {
+            match credentials {
                 Credentials::Cookie(cookie) => {
                     let val = HeaderValue::from_str(cookie).map_err(|e| {
                         P115Error::InvalidInput(format!("invalid Cookie header characters: {e}"))
@@ -254,6 +389,7 @@ impl GuardedTransport {
         Ok(headers)
     }
 
+    #[expect(clippy::too_many_lines)]
     async fn classify_response(
         &self,
         resp: reqwest::Response,
@@ -261,6 +397,7 @@ impl GuardedTransport {
         pool: &EndpointPool,
         base_url: &str,
         permit: p115_core::ProbePermit,
+        openapi: bool,
     ) -> Result<TransportResponse> {
         // Stage 6 & 7: Risk classification + feedback + GuardObserver event emission
         let status = resp.status();
@@ -290,11 +427,11 @@ impl GuardedTransport {
             });
         }
 
-        if status_code == 405 {
+        if matches!(status_code, 401 | 405) {
             self.circuit_breaker.record_transport_abort(permit);
             return Err(P115Error::SessionExpired {
-                code: Some(405),
-                message: "upstream rejected session with HTTP 405".to_owned(),
+                code: Some(i64::from(status_code)),
+                message: format!("upstream rejected session with HTTP {status_code}"),
             });
         }
 
@@ -340,6 +477,20 @@ impl GuardedTransport {
             self.circuit_breaker.record_errno_911(permit).await;
             pool.report_failure(base_url, true);
             return Err(P115Error::CaptchaRequired);
+        }
+
+        if openapi
+            && (terminal_refresh_code(errno)
+                || matches!(
+                    errno,
+                    40_140_123 | 40_140_124 | OPENAPI_ACCESS_EXPIRED | 40_140_126
+                ))
+        {
+            self.circuit_breaker.record_transport_abort(permit);
+            return Err(P115Error::SessionExpired {
+                code: Some(errno),
+                message: "115 rejected the OpenAPI token".to_owned(),
+            });
         }
 
         if matches!(errno, 99 | 990_001 | 990_002 | 405) {

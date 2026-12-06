@@ -93,6 +93,78 @@ pub struct UserInfo {
     pub is_vip: bool,
 }
 
+/// OSS callback configuration supplied by 115, passed through to OSS on completion.
+#[derive(Clone, Deserialize, PartialEq, Eq)]
+pub struct UploadCallback {
+    pub callback: String,
+    pub callback_var: String,
+}
+
+impl fmt::Debug for UploadCallback {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UploadCallback").finish_non_exhaustive()
+    }
+}
+
+/// Temporary OSS credentials scoped to a 115 `OpenAPI` upload.
+#[derive(Clone)]
+pub struct UploadStsToken {
+    pub endpoint: String,
+    pub access_key_id: String,
+    pub access_key_secret: String,
+    pub security_token: String,
+    pub expiration: Option<String>,
+}
+
+impl fmt::Debug for UploadStsToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UploadStsToken")
+            .field("expiration", &self.expiration)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Metadata for initializing an upload into an explicit non-root 115 directory.
+#[derive(Debug, Clone)]
+pub struct UploadInitRequest {
+    pub file_name: String,
+    pub file_size: u64,
+    pub target_cid: u64,
+    pub file_sha1: String,
+    pub pre_sha1: String,
+    pub sign_key: Option<String>,
+    pub sign_val: Option<String>,
+    pub pick_code: Option<String>,
+}
+
+/// The object and optional callback assigned to an upload by 115.
+#[derive(Debug, Clone)]
+pub struct OssUploadTicket {
+    pub bucket: String,
+    pub object: String,
+    pub pickcode: Option<String>,
+    pub callback: Option<UploadCallback>,
+    pub target: String,
+}
+
+/// The next step requested by 115 after upload initialization.
+#[derive(Debug, Clone)]
+pub enum UploadInitOutcome {
+    InstantSuccess {
+        pickcode: Option<String>,
+        file_id: Option<u64>,
+        file_name: String,
+        sha1: String,
+        size_bytes: u64,
+    },
+    RangeChallenge {
+        sign_key: String,
+        start: u64,
+        end_inclusive: u64,
+    },
+    OssUpload(OssUploadTicket),
+}
+
 /// File or directory entry returned by [`crate::P115Client::fs_files`] and [`crate::P115Client::fs_file`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FsNode {

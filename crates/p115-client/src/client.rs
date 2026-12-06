@@ -21,11 +21,14 @@ use crate::credentials::Credentials;
 use crate::models::{
     DirectUrl, FsBreadcrumb, FsFilePage, FsNode, LifeEvent, LifePage, OfflineAddResult,
     OfflineTask, OfflineTaskPage, OfflineTaskStatus, OpenApiQrPollState, OpenApiQrSession,
-    OpenApiTokenResult, QrLoginResult, QrPollState, QrSession, RawFsItem, RawOpenFsItem,
-    RawShareItem, ShareNode, SharePage, SpaceInfo, UserInfo, value_to_bool, value_to_i64,
-    value_to_u64, value_to_u64_lossy,
+    OpenApiTokenResult, OssUploadTicket, QrLoginResult, QrPollState, QrSession, RawFsItem,
+    RawOpenFsItem, RawShareItem, ShareNode, SharePage, SpaceInfo, UploadInitOutcome,
+    UploadInitRequest, UploadStsToken, UserInfo, value_to_bool, value_to_i64, value_to_u64,
+    value_to_u64_lossy,
 };
-use crate::transport::{ApiDomain, GuardedTransport, RequestSpec, default_observer};
+use crate::transport::{
+    ApiDomain, GuardedTransport, RequestSpec, TokenRefreshObserver, default_observer,
+};
 
 /// App version the cookie cloud-download (`/lixianssp/`) endpoint expects.
 const CLOUD_DOWNLOAD_APP_VERSION: &str = "36.2.28";
@@ -40,6 +43,7 @@ pub struct P115ClientBuilder {
     credentials: Credentials,
     policy: GuardPolicy,
     observer: Arc<dyn GuardObserver>,
+    token_refresh_observer: Option<Arc<dyn TokenRefreshObserver>>,
     clock: Arc<dyn Clock>,
     timeout: Duration,
     user_agent: String,
@@ -54,6 +58,7 @@ impl P115ClientBuilder {
             credentials,
             policy: GuardPolicy::default(),
             observer: default_observer(),
+            token_refresh_observer: None,
             clock: Arc::new(SystemClock::new()),
             timeout: Duration::from_secs(15),
             user_agent: DEFAULT_USER_AGENT.to_owned(),
@@ -72,6 +77,13 @@ impl P115ClientBuilder {
     #[must_use]
     pub fn guard_observer(mut self, observer: Arc<dyn GuardObserver>) -> Self {
         self.observer = observer;
+        self
+    }
+
+    /// Receives new `OpenAPI` credentials when the current authorization is refreshed.
+    #[must_use]
+    pub fn token_refresh_observer(mut self, observer: Arc<dyn TokenRefreshObserver>) -> Self {
+        self.token_refresh_observer = Some(observer);
         self
     }
 
@@ -143,6 +155,7 @@ impl P115ClientBuilder {
             &self.policy,
             &self.clock,
             &self.observer,
+            self.token_refresh_observer,
             self.timeout,
             self.user_agent,
             web_pool,
@@ -178,15 +191,15 @@ impl P115Client {
         Self::builder(credentials).build()
     }
 
-    /// Returns a reference to the configured credentials.
+    /// Returns a snapshot of the current credentials.
     #[must_use]
-    pub fn credentials(&self) -> &Credentials {
+    pub fn credentials(&self) -> Credentials {
         self.transport.credentials()
     }
 
     #[must_use]
     fn is_openapi(&self) -> bool {
-        matches!(self.transport.credentials(), Credentials::OpenApi { .. })
+        self.transport.is_openapi()
     }
 
     /// Returns the current circuit-breaker state.
@@ -1576,6 +1589,148 @@ impl P115Client {
         Ok(())
     }
 
+    /// Returns temporary OSS credentials from the official `OpenAPI` upload endpoint.
+    pub async fn upload_get_token(&self) -> Result<UploadStsToken> {
+        let data = self
+            .upload_api(Method::GET, "/open/upload/get_token", None)
+            .await?;
+        let data = match data.as_array().map(Vec::as_slice) {
+            Some([entry]) => entry,
+            _ => &data,
+        };
+        Ok(UploadStsToken {
+            endpoint: upload_field(data, &["endpoint"])?,
+            access_key_id: upload_field(data, &["AccessKeyId", "AccessKeyID"])?,
+            access_key_secret: upload_field(data, &["AccessKeySecret"])?,
+            security_token: upload_field(data, &["SecurityToken"])?,
+            expiration: first_str(data, &["expiration", "Expiration"]).map(str::to_owned),
+        })
+    }
+
+    /// Initializes an `OpenAPI` upload; 115 may deduplicate it or request a file range hash.
+    pub async fn upload_init(&self, req: &UploadInitRequest) -> Result<UploadInitOutcome> {
+        let target = upload_target(req.target_cid)?;
+        if req.file_name.trim().is_empty() {
+            return Err(P115Error::InvalidInput(
+                "missing upload file name".to_owned(),
+            ));
+        }
+        let sha1 = upload_sha1(&req.file_sha1)?;
+        let mut form = vec![
+            ("file_name".to_owned(), req.file_name.clone()),
+            ("file_size".to_owned(), req.file_size.to_string()),
+            ("target".to_owned(), target.clone()),
+            ("fileid".to_owned(), sha1.clone()),
+            ("preid".to_owned(), upload_sha1(&req.pre_sha1)?),
+            ("topupload".to_owned(), "0".to_owned()),
+        ];
+        for (key, value) in [
+            ("sign_key", &req.sign_key),
+            ("sign_val", &req.sign_val),
+            ("pick_code", &req.pick_code),
+        ] {
+            if let Some(value) = value {
+                form.push((key.to_owned(), value.clone()));
+            }
+        }
+        let data = self
+            .upload_api(Method::POST, "/open/upload/init", Some(&form))
+            .await?;
+        match first_i64(&data, &["status"]) {
+            Some(2) => Ok(UploadInitOutcome::InstantSuccess {
+                pickcode: first_str(&data, &["pick_code"]).map(str::to_owned),
+                file_id: data.get("file_id").and_then(value_to_u64),
+                file_name: req.file_name.clone(),
+                sha1,
+                size_bytes: req.file_size,
+            }),
+            Some(7) => {
+                let (start, end_inclusive) = first_str(&data, &["sign_check"])
+                    .and_then(|range| range.split_once('-'))
+                    .and_then(|(start, end)| {
+                        Some((start.parse::<u64>().ok()?, end.parse::<u64>().ok()?))
+                    })
+                    .filter(|&(start, end)| start <= end && end < req.file_size)
+                    .ok_or_else(|| {
+                        P115Error::Transport("invalid upload sign_check range".to_owned())
+                    })?;
+                Ok(UploadInitOutcome::RangeChallenge {
+                    sign_key: upload_field(&data, &["sign_key"])?,
+                    start,
+                    end_inclusive,
+                })
+            }
+            Some(1) => Ok(UploadInitOutcome::OssUpload(upload_ticket(&data, &target)?)),
+            _ => Err(P115Error::Transport(
+                "unexpected OpenAPI upload status".to_owned(),
+            )),
+        }
+    }
+
+    /// Gets the OSS ticket for an existing `OpenAPI` upload (does not resume transfer itself).
+    pub async fn upload_resume(
+        &self,
+        target_cid: u64,
+        file_sha1: &str,
+        file_size: u64,
+        pickcode: &str,
+    ) -> Result<OssUploadTicket> {
+        let target = upload_target(target_cid)?;
+        if pickcode.trim().is_empty() {
+            return Err(P115Error::InvalidInput(
+                "missing upload pick_code".to_owned(),
+            ));
+        }
+        let form = [
+            ("target".to_owned(), target.clone()),
+            ("fileid".to_owned(), upload_sha1(file_sha1)?),
+            ("file_size".to_owned(), file_size.to_string()),
+            ("pick_code".to_owned(), pickcode.to_owned()),
+        ];
+        let data = self
+            .upload_api(Method::POST, "/open/upload/resume", Some(&form))
+            .await?;
+        upload_ticket(&data, &target)
+    }
+
+    async fn upload_api(
+        &self,
+        method: Method,
+        path: &str,
+        form: Option<&[(String, String)]>,
+    ) -> Result<Value> {
+        if !self.is_openapi() {
+            return Err(P115Error::InvalidInput(
+                "115 文件上传仅支持官方 OpenAPI 授权账号".to_owned(),
+            ));
+        }
+        let kind = if method == Method::GET {
+            OperationKind::Read
+        } else {
+            OperationKind::Write
+        };
+        let mut response = self
+            .transport
+            .execute(RequestSpec {
+                domain: ApiDomain::ProApi,
+                kind,
+                method,
+                path,
+                query: &[],
+                form,
+                user_agent_override: None,
+                coalesce_key: None,
+                include_auth: true,
+                enforce_api_state: true,
+            })
+            .await?;
+        response
+            .body
+            .as_object_mut()
+            .and_then(|body| body.remove("data"))
+            .ok_or_else(|| P115Error::Transport("missing OpenAPI upload data".to_owned()))
+    }
+
     /// Escape-hatch request through the full 7-stage guarded pipeline for uncovered 115 endpoints.
     pub async fn raw_request(
         &self,
@@ -1603,6 +1758,49 @@ impl P115Client {
             .await?;
         Ok(resp.body)
     }
+}
+
+fn upload_target(cid: u64) -> Result<String> {
+    if cid == 0 {
+        return Err(P115Error::RootMoveForbidden);
+    }
+    Ok(format!("U_1_{cid}"))
+}
+
+fn upload_sha1(value: &str) -> Result<String> {
+    if value.len() != 40 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(P115Error::InvalidInput("invalid upload SHA-1".to_owned()));
+    }
+    Ok(value.to_ascii_uppercase())
+}
+
+fn upload_field(data: &Value, keys: &[&str]) -> Result<String> {
+    first_str(data, keys)
+        .map(str::to_owned)
+        .ok_or_else(|| P115Error::Transport(format!("missing OpenAPI upload field {}", keys[0])))
+}
+
+fn upload_ticket(data: &Value, target: &str) -> Result<OssUploadTicket> {
+    let callback = match data.get("callback") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(entries)) if entries.is_empty() => None,
+        Some(value) => Some(
+            serde_json::from_value(value.clone())
+                .map_err(|_| P115Error::Transport("invalid OSS callback".to_owned()))?,
+        ),
+    };
+    if first_str(data, &["target"]).is_some_and(|actual| actual != target) {
+        return Err(P115Error::Transport(
+            "OpenAPI upload target did not match requested directory".to_owned(),
+        ));
+    }
+    Ok(OssUploadTicket {
+        bucket: upload_field(data, &["bucket"])?,
+        object: upload_field(data, &["object"])?,
+        pickcode: first_str(data, &["pick_code"]).map(str::to_owned),
+        callback,
+        target: target.to_owned(),
+    })
 }
 
 /// Domain, path and form of one write request.
@@ -1815,7 +2013,7 @@ fn parse_life_page(data_opt: Option<&Value>) -> Result<LifePage> {
     })
 }
 
-fn parse_openapi_token_response(body: &Value) -> Result<OpenApiTokenResult> {
+pub(crate) fn parse_openapi_token_response(body: &Value) -> Result<OpenApiTokenResult> {
     let data = body.get("data").ok_or_else(|| {
         P115Error::Transport("missing `data` in OpenAPI token response".to_owned())
     })?;
@@ -2021,4 +2219,194 @@ fn parse_downurl_entry_map(
         user_agent: user_agent.to_owned(),
         cookies,
     })
+}
+
+#[cfg(test)]
+mod upload_auth_tests {
+    use super::*;
+    use async_trait::async_trait;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use wiremock::matchers::{body_string, header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn oauth() -> Credentials {
+        Credentials::OpenApi {
+            access_token: "old".into(),
+            refresh_token: Some("refresh".into()),
+        }
+    }
+
+    #[derive(Default)]
+    struct Observer(AtomicUsize);
+
+    #[async_trait]
+    impl TokenRefreshObserver for Observer {
+        async fn on_token_refreshed(&self, token: &OpenApiTokenResult) {
+            assert_eq!(token.refresh_token, "rotated");
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_expired_requests_rotate_once() {
+        let server = MockServer::start().await;
+        for path_name in ["/open/test-a", "/open/test-b"] {
+            Mock::given(path(path_name))
+                .and(header("authorization", "Bearer old"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_delay(Duration::from_millis(60))
+                        .set_body_json(json!({"state": false, "errno": 40_140_125})),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+            Mock::given(path(path_name))
+                .and(header("authorization", "Bearer new"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({"state": true})))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        Mock::given(method("POST"))
+            .and(path("/open/refreshToken"))
+            .and(body_string("refresh_token=refresh"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                json!({"state": true, "data": {"access_token": "new", "refresh_token": "rotated"}}),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let observer = Arc::new(Observer::default());
+        let client = P115Client::builder(oauth())
+            .mock_all_domains(server.uri())
+            .token_refresh_observer(observer.clone())
+            .build()
+            .unwrap();
+        let (a, b) = tokio::join!(
+            client.raw_request(
+                ApiDomain::ProApi,
+                OperationKind::Read,
+                Method::GET,
+                "/open/test-a",
+                &[],
+                None
+            ),
+            client.raw_request(
+                ApiDomain::ProApi,
+                OperationKind::Read,
+                Method::GET,
+                "/open/test-b",
+                &[],
+                None
+            ),
+        );
+        assert!(a.is_ok() && b.is_ok());
+        assert_eq!(observer.0.load(Ordering::Relaxed), 1);
+        assert_eq!(client.credentials().bearer_token(), Some("new"));
+    }
+
+    #[tokio::test]
+    async fn terminal_resource_errors_and_http_401_do_not_refresh() {
+        let server = MockServer::start().await;
+        for (path_name, status, code) in [
+            ("/open/mismatch", 200, 40_140_126),
+            ("/open/malformed", 200, 40_140_123),
+            ("/open/revoked", 200, 40_140_137),
+            ("/open/http-401", 401, 401),
+        ] {
+            Mock::given(path(path_name))
+                .respond_with(
+                    ResponseTemplate::new(status)
+                        .set_body_json(json!({"state": false, "errno": code})),
+                )
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        Mock::given(path("/open/refreshToken"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let client = P115Client::builder(oauth())
+            .mock_all_domains(server.uri())
+            .build()
+            .unwrap();
+        for (p, code) in [
+            ("/open/mismatch", 40_140_126),
+            ("/open/malformed", 40_140_123),
+            ("/open/revoked", 40_140_137),
+            ("/open/http-401", 401),
+        ] {
+            assert!(
+                matches!(client.raw_request(ApiDomain::ProApi, OperationKind::Read, Method::GET, p, &[], None).await,
+                Err(P115Error::SessionExpired {code: Some(actual), ..}) if code == actual)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn revoked_refresh_grant_is_not_retried() {
+        let server = MockServer::start().await;
+        Mock::given(path("/open/user/info"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"state": false, "errno": 40_140_125})),
+            )
+            .expect(2)
+            .mount(&server)
+            .await;
+        Mock::given(path("/open/refreshToken"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"state": false, "errno": 40_140_137})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = P115Client::builder(oauth())
+            .mock_all_domains(server.uri())
+            .build()
+            .unwrap();
+        assert!(matches!(
+            client.user_info().await,
+            Err(P115Error::SessionExpired {
+                code: Some(40_140_137),
+                ..
+            })
+        ));
+        assert!(client.credentials().refresh_token().is_none());
+        assert!(matches!(
+            client.user_info().await,
+            Err(P115Error::SessionExpired {
+                code: Some(40_140_125),
+                ..
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn upload_refuses_root_and_non_openapi_credentials() {
+        let client = P115Client::new(Credentials::Cookie("UID=1_A1_2".to_owned())).unwrap();
+        let mut request = UploadInitRequest {
+            file_name: "test".into(),
+            file_size: 1,
+            target_cid: 0,
+            file_sha1: "a".repeat(40),
+            pre_sha1: "b".repeat(40),
+            sign_key: None,
+            sign_val: None,
+            pick_code: None,
+        };
+        assert!(matches!(
+            client.upload_init(&request).await,
+            Err(P115Error::RootMoveForbidden)
+        ));
+        request.target_cid = 1;
+        assert!(matches!(
+            client.upload_init(&request).await,
+            Err(P115Error::InvalidInput(_))
+        ));
+    }
 }

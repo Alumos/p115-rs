@@ -1,6 +1,9 @@
 //! Asynchronous directory pagination streams, `life_list` incremental cursor
 //! streams, and zero-byte share tree walkers for `p115-rs`.
 
+pub mod upload;
+pub use upload::{UploadOptions, UploadProgress, UploadResult, UploadStage, upload_file};
+
 use std::collections::VecDeque;
 use std::future::{Future, poll_fn};
 use std::pin::Pin;
