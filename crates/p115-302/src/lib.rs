@@ -2,6 +2,7 @@
 //! `p115-client`, `p115-cipher`, and `p115-core`.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -57,7 +58,12 @@ struct CachedEntry {
 pub struct InMemoryDirectUrlCache {
     entries: DashMap<CacheKey, CachedEntry>,
     clock: Arc<dyn Clock>,
+    inserts: AtomicUsize,
 }
+
+/// Expired entries are dropped every this many inserts: most links are fetched once (a probe,
+/// a single playback) and would otherwise stay in the map forever.
+const SWEEP_EVERY_INSERTS: usize = 64;
 
 impl InMemoryDirectUrlCache {
     /// Creates a new in-memory cache using [`SystemClock`].
@@ -72,6 +78,7 @@ impl InMemoryDirectUrlCache {
         Self {
             entries: DashMap::new(),
             clock,
+            inserts: AtomicUsize::new(0),
         }
     }
 }
@@ -100,8 +107,19 @@ impl DirectUrlCache for InMemoryDirectUrlCache {
         if ttl.is_zero() {
             return;
         }
-        let expires_at = self.clock.now_monotonic() + ttl;
-        self.entries.insert(key, CachedEntry { value, expires_at });
+        let now = self.clock.now_monotonic();
+        if self.inserts.fetch_add(1, Ordering::Relaxed) % SWEEP_EVERY_INSERTS
+            == SWEEP_EVERY_INSERTS - 1
+        {
+            self.entries.retain(|_, entry| now < entry.expires_at);
+        }
+        self.entries.insert(
+            key,
+            CachedEntry {
+                value,
+                expires_at: now + ttl,
+            },
+        );
     }
 
     async fn invalidate_account(&self, account_id: &str) {
@@ -178,6 +196,42 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
+
+    #[tokio::test]
+    async fn cache_drops_expired_links_that_are_never_fetched_again() {
+        let clock = Arc::new(ManualClock::default());
+        let cache = InMemoryDirectUrlCache::with_clock(clock.clone());
+        let link = |n: usize| DirectUrl {
+            file_id: n as u64,
+            file_name: format!("{n}.mkv"),
+            file_size: 1,
+            pickcode: format!("pc{n}"),
+            url: format!("https://cdn.example/{n}"),
+            user_agent: "probe".to_owned(),
+            cookies: Vec::new(),
+        };
+        let key = |n: usize| CacheKey {
+            account_id: "1".to_owned(),
+            pickcode: format!("pc{n}"),
+            ua_hash: 0,
+        };
+        for n in 0..SWEEP_EVERY_INSERTS {
+            cache.insert(key(n), link(n), Duration::from_mins(15)).await;
+        }
+        assert_eq!(cache.entries.len(), SWEEP_EVERY_INSERTS);
+        clock.advance(Duration::from_mins(16));
+        for n in 0..SWEEP_EVERY_INSERTS {
+            cache
+                .insert(key(1000 + n), link(n), Duration::from_mins(15))
+                .await;
+        }
+        assert_eq!(
+            cache.entries.len(),
+            SWEEP_EVERY_INSERTS,
+            "expired links swept"
+        );
+        assert!(cache.get(&key(1000)).await.is_some());
+    }
 
     #[tokio::test]
     async fn resolver_caches_by_user_agent_and_expires_on_clock() {
