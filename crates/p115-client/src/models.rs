@@ -227,12 +227,39 @@ pub struct ShareNode {
     pub sha1: Option<String>,
 }
 
+/// How long a share stays open, from `data.shareinfo` of `share/snap`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ShareExpiry {
+    /// 115 did not say.
+    #[default]
+    Unknown,
+    /// "长期": the share has no end date.
+    Never,
+    /// Closes at this Unix time (seconds).
+    At(i64),
+}
+
+impl ShareExpiry {
+    /// Reads `expire_time` (`-1` = no end date), falling back to a `share_duration` of `-1`.
+    pub(crate) fn from_share_info(info: &serde_json::Value) -> Self {
+        let field = |key: &str| info.get(key).and_then(value_to_i64);
+        match field("expire_time") {
+            Some(-1) => Self::Never,
+            Some(at) if at > 0 => Self::At(at),
+            _ if field("share_duration") == Some(-1) => Self::Never,
+            _ => Self::Unknown,
+        }
+    }
+}
+
 /// Paginated share directory listing returned by [`crate::P115Client::share_snap`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SharePage {
     pub share_code: String,
     /// Share title from `data.shareinfo.share_title` when 115 provides it.
     pub title: Option<String>,
+    /// When the share closes, from `data.shareinfo.expire_time`.
+    pub expiry: ShareExpiry,
     pub cid: u64,
     pub offset: u64,
     pub limit: u32,
@@ -513,4 +540,25 @@ where
 {
     let val = Option::<serde_json::Value>::deserialize(deserializer)?;
     Ok(val.as_ref().and_then(value_to_i64))
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::ShareExpiry;
+
+    #[test]
+    fn share_expiry_reads_every_shape_115_sends() {
+        let read = |info| ShareExpiry::from_share_info(&info);
+        assert_eq!(read(json!({ "expire_time": -1 })), ShareExpiry::Never);
+        assert_eq!(read(json!({ "expire_time": "-1" })), ShareExpiry::Never);
+        assert_eq!(
+            read(json!({ "expire_time": 1_765_900_000, "share_duration": 7 })),
+            ShareExpiry::At(1_765_900_000)
+        );
+        assert_eq!(read(json!({ "share_duration": -1 })), ShareExpiry::Never);
+        assert_eq!(read(json!({ "expire_time": 0 })), ShareExpiry::Unknown);
+        assert_eq!(read(json!({})), ShareExpiry::Unknown);
+    }
 }

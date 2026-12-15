@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use p115_client::{Credentials, P115Client, QrPollState};
+use p115_client::{Credentials, P115Client, QrPollState, ShareExpiry};
 use p115_core::{
     ClientApp, GuardEvent, GuardObserver, GuardPolicy, GuardState, ManualClock, P115Error,
 };
@@ -385,7 +385,7 @@ async fn fs_share_and_mkdir_apis_parse_mixed_json_types() {
             "state": true,
             "data": {
                 "count": 1,
-                "shareinfo": { "share_title": "零字节测试分享" },
+                "shareinfo": { "share_title": "零字节测试分享", "expire_time": "1765900000" },
                 "list": [
                     { "fid": "777", "pid": "0", "n": "ZeroByte.mkv", "s": 1234 }
                 ]
@@ -423,6 +423,7 @@ async fn fs_share_and_mkdir_apis_parse_mixed_json_types() {
     assert_eq!(snap.items.len(), 1);
     assert_eq!(snap.items[0].name, "ZeroByte.mkv");
     assert_eq!(snap.title.as_deref(), Some("零字节测试分享"));
+    assert_eq!(snap.expiry, ShareExpiry::At(1_765_900_000));
 
     client
         .share_receive("sw111", Some("pass"), &[777], new_cid)

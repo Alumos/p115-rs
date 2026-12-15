@@ -22,7 +22,7 @@ use crate::models::{
     DirectUrl, FsBreadcrumb, FsFilePage, FsNode, LifeEvent, LifePage, OfflineAddResult,
     OfflineTask, OfflineTaskPage, OfflineTaskStatus, OpenApiQrPollState, OpenApiQrSession,
     OpenApiTokenResult, OssUploadTicket, QrLoginResult, QrPollState, QrSession, RawFsItem,
-    RawOpenFsItem, RawShareItem, ShareNode, SharePage, SpaceInfo, UploadInitOutcome,
+    RawOpenFsItem, RawShareItem, ShareExpiry, ShareNode, SharePage, SpaceInfo, UploadInitOutcome,
     UploadInitRequest, UploadStsToken, UserInfo, value_to_bool, value_to_i64, value_to_u64,
     value_to_u64_lossy,
 };
@@ -1222,10 +1222,15 @@ impl P115Client {
             .map(str::trim)
             .filter(|t| !t.is_empty())
             .map(str::to_owned);
+        let expiry = data
+            .get("shareinfo")
+            .map(ShareExpiry::from_share_info)
+            .unwrap_or_default();
 
         Ok(SharePage {
             share_code: share_code.to_owned(),
             title,
+            expiry,
             cid,
             offset,
             limit: effective_limit,
