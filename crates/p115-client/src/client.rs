@@ -22,9 +22,9 @@ use crate::models::{
     DirectUrl, FsBreadcrumb, FsFilePage, FsNode, LifeEvent, LifePage, OfflineAddResult,
     OfflineTask, OfflineTaskPage, OfflineTaskStatus, OpenApiQrPollState, OpenApiQrSession,
     OpenApiTokenResult, OssUploadTicket, QrLoginResult, QrPollState, QrSession, RawFsItem,
-    RawOpenFsItem, RawShareItem, ShareExpiry, ShareNode, SharePage, SpaceInfo, UploadInitOutcome,
-    UploadInitRequest, UploadStsToken, UserInfo, value_to_bool, value_to_i64, value_to_u64,
-    value_to_u64_lossy,
+    RawOpenFsItem, RawShareItem, RecycleEntry, RecyclePage, RecycleRestoreFailure, ShareExpiry,
+    ShareNode, SharePage, SpaceInfo, UploadInitOutcome, UploadInitRequest, UploadStsToken,
+    UserInfo, value_to_bool, value_to_i64, value_to_u64, value_to_u64_lossy,
 };
 use crate::transport::{
     ApiDomain, GuardedTransport, RequestSpec, TokenRefreshObserver, default_observer,
@@ -1594,6 +1594,117 @@ impl P115Client {
         Ok(())
     }
 
+    /// Lists the recycle bin, newest deletion first (`/rb` or `OpenAPI` `/open/rb/list`).
+    pub async fn recycle_list(&self, offset: u64, limit: u32) -> Result<RecyclePage> {
+        let mut query = vec![
+            ("offset".to_owned(), offset.to_string()),
+            ("limit".to_owned(), limit.max(1).to_string()),
+        ];
+        let (domain, path) = if self.is_openapi() {
+            (ApiDomain::ProApi, "/open/rb/list")
+        } else {
+            query.push(("aid".to_owned(), "7".to_owned()));
+            query.push(("cid".to_owned(), "0".to_owned()));
+            (ApiDomain::WebApi, "/rb")
+        };
+        let resp = self
+            .transport
+            .execute(RequestSpec {
+                domain,
+                kind: OperationKind::Read,
+                method: Method::GET,
+                path,
+                query: &query,
+                form: None,
+                user_agent_override: None,
+                coalesce_key: None,
+                include_auth: true,
+                enforce_api_state: true,
+            })
+            .await?;
+        Ok(parse_recycle_page(&resp.body))
+    }
+
+    /// Restores recycle bin entries to where they were deleted from.
+    ///
+    /// 115 answers per entry, so a successful call can still return refused ones. Do not run
+    /// restores concurrently on one account.
+    pub async fn recycle_restore(&self, ids: &[u64]) -> Result<Vec<RecycleRestoreFailure>> {
+        require_recycle_ids(ids)?;
+        let (domain, path, form) = if self.is_openapi() {
+            (
+                ApiDomain::ProApi,
+                "/open/rb/revert",
+                vec![("tid".to_owned(), join_u64_csv(ids))],
+            )
+        } else {
+            let form = ids
+                .iter()
+                .enumerate()
+                .map(|(idx, id)| (format!("rid[{idx}]"), id.to_string()))
+                .collect();
+            (ApiDomain::WebApi, "/rb/revert", form)
+        };
+        let body = self.recycle_write(domain, path, &form).await?;
+        Ok(parse_recycle_restore(&body))
+    }
+
+    /// Permanently deletes recycle bin entries. This cannot be undone.
+    ///
+    /// `password` is the account's 6-digit security key, needed when
+    /// [`RecyclePage::password_required`] is set.
+    pub async fn recycle_delete(&self, ids: &[u64], password: Option<&str>) -> Result<()> {
+        require_recycle_ids(ids)?;
+        self.recycle_purge(Some(ids), password).await
+    }
+
+    /// Permanently deletes everything in the recycle bin. This cannot be undone.
+    pub async fn recycle_clear(&self, password: Option<&str>) -> Result<()> {
+        self.recycle_purge(None, password).await
+    }
+
+    /// 115 empties the whole bin when `tid` is missing, so `None` is only passed by `recycle_clear`.
+    async fn recycle_purge(&self, ids: Option<&[u64]>, password: Option<&str>) -> Result<()> {
+        let mut form = Vec::new();
+        if let Some(ids) = ids {
+            form.push(("tid".to_owned(), join_u64_csv(ids)));
+        }
+        if let Some(password) = password.map(str::trim).filter(|p| !p.is_empty()) {
+            form.push(("password".to_owned(), password.to_owned()));
+        }
+        let (domain, path) = if self.is_openapi() {
+            (ApiDomain::ProApi, "/open/rb/del")
+        } else {
+            (ApiDomain::WebApi, "/rb/secret_del")
+        };
+        self.recycle_write(domain, path, &form).await?;
+        Ok(())
+    }
+
+    async fn recycle_write(
+        &self,
+        domain: ApiDomain,
+        path: &str,
+        form: &[(String, String)],
+    ) -> Result<Value> {
+        let resp = self
+            .transport
+            .execute(RequestSpec {
+                domain,
+                kind: OperationKind::Write,
+                method: Method::POST,
+                path,
+                query: &[],
+                form: Some(form),
+                user_agent_override: None,
+                coalesce_key: None,
+                include_auth: true,
+                enforce_api_state: true,
+            })
+            .await?;
+        Ok(resp.body)
+    }
+
     /// Returns temporary OSS credentials from the official `OpenAPI` upload endpoint.
     pub async fn upload_get_token(&self) -> Result<UploadStsToken> {
         let data = self
@@ -1940,6 +2051,75 @@ fn parse_offline_page(body: &Value, requested_page: u32) -> OfflineTaskPage {
         page_count,
         count,
     }
+}
+
+fn require_recycle_ids(ids: &[u64]) -> Result<()> {
+    if ids.is_empty() || ids.contains(&0) {
+        return Err(P115Error::InvalidInput(
+            "recycle bin operation requires non-zero entry IDs".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Cookie replies carry a `data` array; `OpenAPI` replies key entries by ID next to the counters.
+fn parse_recycle_page(body: &Value) -> RecyclePage {
+    let data = body.get("data").unwrap_or(&Value::Null);
+    let meta = if data.is_object() { data } else { body };
+    let mut entries: Vec<RecycleEntry> = match data {
+        Value::Array(list) => list.iter().filter_map(parse_recycle_entry).collect(),
+        Value::Object(map) => map.values().filter_map(parse_recycle_entry).collect(),
+        _ => Vec::new(),
+    };
+    entries.sort_by_key(|entry| std::cmp::Reverse((entry.deleted_at, entry.id)));
+    RecyclePage {
+        count: meta
+            .get("count")
+            .and_then(value_to_u64)
+            .unwrap_or(entries.len() as u64),
+        password_required: meta.get("rb_pass").and_then(value_to_bool) == Some(true),
+        entries,
+    }
+}
+
+fn parse_recycle_entry(item: &Value) -> Option<RecycleEntry> {
+    Some(RecycleEntry {
+        id: item.get("id").and_then(value_to_u64)?,
+        name: first_str(item, &["file_name", "name"])?.to_owned(),
+        is_dir: first_i64(item, &["type"]) == Some(2),
+        size_bytes: item
+            .get("file_size")
+            .and_then(value_to_u64_lossy)
+            .unwrap_or(0),
+        deleted_at: first_i64(item, &["dtime"]),
+        parent_cid: item.get("cid").and_then(value_to_u64),
+        parent_name: first_str(item, &["parent_name"]).map(str::to_owned),
+        pickcode: first_str(item, &["pick_code"]).map(str::to_owned),
+    })
+}
+
+fn parse_recycle_restore(body: &Value) -> Vec<RecycleRestoreFailure> {
+    let Some(results) = body
+        .get("data")
+        .filter(|data| data.is_object())
+        .unwrap_or(body)
+        .as_object()
+    else {
+        return Vec::new();
+    };
+    results
+        .iter()
+        .filter_map(|(key, result)| {
+            let id = key.parse().ok()?;
+            let refused = result.get("state").and_then(value_to_bool) == Some(false);
+            refused.then(|| RecycleRestoreFailure {
+                id,
+                message: first_str(result, &["error", "message"])
+                    .unwrap_or("115 refused to restore this entry")
+                    .to_owned(),
+            })
+        })
+        .collect()
 }
 
 fn parse_life_page(data_opt: Option<&Value>) -> Result<LifePage> {

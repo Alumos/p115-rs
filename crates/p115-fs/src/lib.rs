@@ -1,6 +1,7 @@
 //! Asynchronous directory pagination streams, `life_list` incremental cursor
 //! streams, and zero-byte share tree walkers for `p115-rs`.
 
+mod checkpoint;
 pub mod upload;
 pub use upload::{UploadOptions, UploadProgress, UploadResult, UploadStage, upload_file};
 

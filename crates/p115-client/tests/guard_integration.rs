@@ -1181,3 +1181,107 @@ async fn offline_download_cookie_routes_use_clouddownload() {
     let empty = client.offline_add_urls(&["  ".to_owned()], 0).await;
     assert!(matches!(empty, Err(P115Error::InvalidInput(_))));
 }
+
+#[tokio::test]
+async fn recycle_bin_openapi_list_restore_delete() {
+    use wiremock::matchers::body_string;
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/open/rb/list"))
+        .and(query_param("offset", "0"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "state": true, "code": 0,
+            "data": {
+                "offset": 0, "limit": 32, "count": "2", "rb_pass": 1,
+                "11": { "id": "11", "file_name": "old.mkv", "type": "1", "file_size": "42",
+                        "dtime": "1700000000", "cid": "7", "parent_name": "Movies", "pick_code": "pc" },
+                "12": { "id": "12", "file_name": "Season 1", "type": "2", "file_size": "",
+                        "dtime": "1700000100", "cid": "8", "parent_name": "TV" }
+            }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/open/rb/revert"))
+        .and(body_string("tid=11%2C12"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "state": true,
+            "data": {
+                "11": { "state": true, "error": "", "errno": 0 },
+                "12": { "state": false, "error": "原目录不存在", "errno": 1 }
+            }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/open/rb/del"))
+        .and(body_string("tid=11"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({ "state": true, "data": ["11"] })),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let client = P115Client::builder(Credentials::OpenApi {
+        access_token: "tok".into(),
+        refresh_token: None,
+    })
+    .mock_all_domains(server.uri())
+    .build()
+    .expect("client");
+
+    let page = client.recycle_list(0, 32).await.expect("list");
+    assert_eq!(page.count, 2);
+    assert!(page.password_required);
+    assert_eq!(
+        page.entries.iter().map(|e| e.id).collect::<Vec<_>>(),
+        [12, 11]
+    );
+    assert!(page.entries[0].is_dir);
+    assert_eq!(page.entries[1].size_bytes, 42);
+    assert_eq!(page.entries[1].parent_name.as_deref(), Some("Movies"));
+
+    let refused = client.recycle_restore(&[11, 12]).await.expect("restore");
+    assert_eq!(refused.len(), 1);
+    assert_eq!(
+        (refused[0].id, refused[0].message.as_str()),
+        (12, "原目录不存在")
+    );
+    client.recycle_delete(&[11], None).await.expect("delete");
+}
+
+/// A missing `tid` empties the whole bin, so deleting nothing must never reach 115.
+#[tokio::test]
+async fn recycle_bin_cookie_never_clears_by_accident() {
+    use wiremock::matchers::body_string;
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/rb/secret_del"))
+        .and(body_string("password=123456"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "state": true })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/rb"))
+        .and(query_param("aid", "7"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "state": true, "count": 5, "rb_pass": 0,
+            "data": [{ "id": "21", "file_name": "a.srt", "type": 1, "file_size": 3, "dtime": "1700000000" }]
+        })))
+        .mount(&server)
+        .await;
+    let client = P115Client::builder(Credentials::Cookie("UID=1_A1_1; CID=c; SEID=s".into()))
+        .mock_all_domains(server.uri())
+        .build()
+        .expect("client");
+
+    assert!(client.recycle_delete(&[], Some("123456")).await.is_err());
+    assert!(client.recycle_restore(&[]).await.is_err());
+    let page = client.recycle_list(0, 1).await.expect("list");
+    assert_eq!((page.count, page.entries.len()), (5, 1));
+    assert!(!page.password_required);
+    client.recycle_clear(Some("123456")).await.expect("clear");
+}

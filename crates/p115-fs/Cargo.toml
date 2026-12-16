@@ -17,6 +17,7 @@ p115-client.workspace = true
 p115-core.workspace = true
 
 reqwest.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "rt", "time"] }
 url.workspace = true

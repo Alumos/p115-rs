@@ -2,7 +2,7 @@
 
 use std::fs::File;
 use std::io::{self, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use base64::Engine as _;
@@ -18,6 +18,8 @@ use serde_json::Value;
 use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
 use url::{Host, Url};
 
+use crate::checkpoint::{Checkpoint, CheckpointFile};
+
 /// Controls the size and timeout of requests sent to OSS.
 #[derive(Debug, Clone)]
 pub struct UploadOptions {
@@ -26,6 +28,9 @@ pub struct UploadOptions {
     pub part_size_bytes: u64,
     pub part_timeout: Duration,
     pub max_part_retries: u32,
+    /// Keeps unfinished multipart uploads resumable across restarts. Use one directory per account:
+    /// a checkpoint is only valid for the account that started the upload.
+    pub checkpoint_dir: Option<PathBuf>,
     /// Trusted caller only. Overrides the provider's OSS endpoint; never take this from an end-user request.
     pub oss_endpoint_override: Option<String>,
 }
@@ -38,6 +43,7 @@ impl Default for UploadOptions {
             part_size_bytes: 10 * 1024 * 1024,
             part_timeout: Duration::from_mins(10),
             max_part_retries: 3,
+            checkpoint_dir: None,
             oss_endpoint_override: None,
         }
     }
@@ -74,7 +80,10 @@ pub struct UploadResult {
 }
 
 /// Uploads a non-empty regular file to an explicit 115 directory via `OpenAPI`.
-// shortcut: starts a fresh transfer; add persisted multipart checkpoints using upload_resume if restart recovery is needed.
+///
+/// With [`UploadOptions::checkpoint_dir`] set, calling this again with the same file and target
+/// after an interruption sends only the parts OSS does not have yet. Dropping the future is a
+/// safe way to pause.
 #[allow(clippy::too_many_lines)]
 pub async fn upload_file<F>(
     client: &P115Client,
@@ -130,7 +139,31 @@ where
     if digest.size != meta.len() {
         return Err(file_changed());
     }
+    let checkpoint = options
+        .checkpoint_dir
+        .as_deref()
+        .map(|dir| CheckpointFile::new(dir, &digest.quick_id, digest.size, target_cid));
     notify(UploadStage::Initializing, 0);
+    if let Some(saved_at) = &checkpoint
+        && let Some((mut oss, started, pickcode)) =
+            reopen_transfer(client, saved_at, &digest, target_cid, &options).await?
+    {
+        let mut file = tokio::fs::File::from_std(std_file);
+        let confirmed = oss
+            .multipart(
+                client,
+                &mut file,
+                digest.size,
+                started,
+                &options,
+                checkpoint.as_ref(),
+                &mut notify,
+            )
+            .await?;
+        notify(UploadStage::Done, digest.size);
+        return Ok(uploaded(name, digest, confirmed, pickcode));
+    }
+
     let mut req = UploadInitRequest {
         file_name: name.to_owned(),
         file_size: digest.size,
@@ -182,22 +215,102 @@ where
     file = tokio::fs::File::from_std(std_file);
     file.seek(SeekFrom::Start(0)).await.map_err(file_error)?;
     let mut oss = OssTransfer::new(client, &ticket, &options).await?;
-    notify(UploadStage::Uploading, 0);
-    let (pickcode, file_id) = if digest.size <= options.multipart_threshold_bytes {
+    let confirmed = if digest.size <= options.multipart_threshold_bytes {
+        notify(UploadStage::Uploading, 0);
         oss.put(&mut file, &digest).await?
     } else {
-        oss.multipart(client, &mut file, digest.size, &options, &mut notify)
-            .await?
+        let started = oss.initiate(digest.size, &options).await?;
+        if let Some(saved_at) = &checkpoint
+            && let Some(pickcode) = &ticket.pickcode
+        {
+            // Without a checkpoint the upload still works, it just cannot be resumed.
+            let _ = saved_at.save(&Checkpoint {
+                bucket: ticket.bucket.clone(),
+                object: ticket.object.clone(),
+                pickcode: pickcode.clone(),
+                upload_id: started.upload_id.clone(),
+                part_size: started.part_size,
+            });
+        }
+        oss.multipart(
+            client,
+            &mut file,
+            digest.size,
+            started,
+            &options,
+            checkpoint.as_ref(),
+            &mut notify,
+        )
+        .await?
     };
     notify(UploadStage::Done, digest.size);
-    Ok(UploadResult {
-        file_name: req.file_name,
+    Ok(uploaded(name, digest, confirmed, ticket.pickcode))
+}
+
+fn uploaded(
+    name: &str,
+    digest: FileDigest,
+    (pickcode, file_id): (Option<String>, Option<u64>),
+    ticket_pickcode: Option<String>,
+) -> UploadResult {
+    UploadResult {
+        file_name: name.to_owned(),
         size_bytes: digest.size,
         sha1: digest.quick_id,
-        pickcode: pickcode.or(ticket.pickcode),
+        pickcode: pickcode.or(ticket_pickcode),
         file_id,
         instant_uploaded: false,
-    })
+    }
+}
+
+/// Reopens the transfer a checkpoint describes. `None` means the upload must start over.
+async fn reopen_transfer(
+    client: &P115Client,
+    saved_at: &CheckpointFile,
+    digest: &FileDigest,
+    target_cid: u64,
+    options: &UploadOptions,
+) -> Result<Option<(OssTransfer, MultipartState, Option<String>)>> {
+    let Some(saved) = saved_at.load() else {
+        return Ok(None);
+    };
+    let ticket = match client
+        .upload_resume(target_cid, &digest.quick_id, digest.size, &saved.pickcode)
+        .await
+    {
+        Ok(ticket) if ticket.bucket == saved.bucket && ticket.object == saved.object => ticket,
+        Err(err) if err.is_risk_signal() || matches!(err, P115Error::SessionExpired { .. }) => {
+            return Err(err);
+        }
+        // A real network failure fails the following upload_init too, which keeps the checkpoint.
+        Err(P115Error::Transport(_)) => return Ok(None),
+        Ok(_) | Err(_) => {
+            saved_at.clear();
+            return Ok(None);
+        }
+    };
+    let oss = OssTransfer::new(client, &ticket, options).await?;
+    match oss
+        .stored_parts(&saved.upload_id, saved.part_size, digest.size)
+        .await
+    {
+        Ok(etags) => Ok(Some((
+            oss,
+            MultipartState {
+                upload_id: saved.upload_id,
+                part_size: saved.part_size,
+                etags,
+            },
+            Some(saved.pickcode),
+        ))),
+        Err(P115Error::ApiError {
+            code: 400..=499, ..
+        }) => {
+            saved_at.clear();
+            Ok(None)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 async fn hash_file(mut file: File) -> Result<(FileDigest, File)> {
@@ -324,6 +437,13 @@ fn extract_xml_tag<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
     (!value.is_empty()).then_some(value)
 }
 
+/// An open multipart upload and the `ETag`s of its leading parts that OSS already has.
+struct MultipartState {
+    upload_id: String,
+    part_size: u64,
+    etags: Vec<String>,
+}
+
 struct OssTransfer {
     http: reqwest::Client,
     token: UploadStsToken,
@@ -336,6 +456,8 @@ struct OssTransfer {
 #[derive(Default)]
 struct OssRequest<'a> {
     query: &'a [(&'a str, &'a str)],
+    /// Parameters OSS leaves out of the V1 signature.
+    unsigned_query: &'a [(&'a str, &'a str)],
     content_type: &'a str,
     md5: &'a str,
     body: Bytes,
@@ -405,6 +527,9 @@ impl OssTransfer {
                 resource.push('=');
                 resource.push_str(value);
             }
+        }
+        for (name, value) in spec.unsigned_query {
+            url.query_pairs_mut().append_pair(name, value);
         }
         let auth = oss_v1_authorization(
             &self.token.access_key_id,
@@ -478,18 +603,8 @@ impl OssTransfer {
         parse_callback(response, self.callback.is_some()).await
     }
 
-    async fn multipart<F>(
-        &mut self,
-        client: &P115Client,
-        file: &mut tokio::fs::File,
-        size: u64,
-        options: &UploadOptions,
-        notify: &mut F,
-    ) -> Result<(Option<String>, Option<u64>)>
-    where
-        F: FnMut(UploadStage, u64) + Send,
-    {
-        let response = self
+    async fn initiate(&self, size: u64, options: &UploadOptions) -> Result<MultipartState> {
+        let xml = self
             .send(
                 Method::POST,
                 OssRequest {
@@ -497,8 +612,7 @@ impl OssTransfer {
                     ..OssRequest::default()
                 },
             )
-            .await?;
-        let xml = response
+            .await?
             .text()
             .await
             .map_err(|_| protocol("could not read OSS initiation response"))?;
@@ -508,25 +622,117 @@ impl OssTransfer {
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~'))
             })
             .ok_or_else(|| protocol("missing or invalid OSS upload ID"))?;
+        Ok(MultipartState {
+            upload_id: upload_id.to_owned(),
+            part_size: options
+                .part_size_bytes
+                .max(100 * 1024)
+                .max(size.div_ceil(10_000)),
+            etags: Vec::new(),
+        })
+    }
+
+    /// Lists the unbroken run of complete parts OSS holds, starting at part 1.
+    async fn stored_parts(
+        &self,
+        upload_id: &str,
+        part_size: u64,
+        size: u64,
+    ) -> Result<Vec<String>> {
+        let mut etags: Vec<String> = Vec::new();
+        let mut marker = String::from("0");
+        loop {
+            let xml = self
+                .send(
+                    Method::GET,
+                    OssRequest {
+                        query: &[("uploadId", upload_id)],
+                        unsigned_query: &[("part-number-marker", &marker)],
+                        ..OssRequest::default()
+                    },
+                )
+                .await?
+                .text()
+                .await
+                .map_err(|_| protocol("could not read OSS part list"))?;
+            for part in xml
+                .split("<Part>")
+                .skip(1)
+                .filter_map(|p| p.split("</Part>").next())
+            {
+                let sent = etags.len() as u64 * part_size;
+                let expected = part_size.min(size.saturating_sub(sent));
+                let number = extract_xml_tag(part, "PartNumber").and_then(|n| n.parse().ok());
+                let stored = extract_xml_tag(part, "Size").and_then(|n| n.parse().ok());
+                let etag = extract_xml_tag(part, "ETag")
+                    .map(|tag| tag.replace("&quot;", "\""))
+                    .filter(|tag| is_valid_etag(tag));
+                let (Some(etag), true) = (
+                    etag,
+                    expected > 0
+                        && number == Some(etags.len() as u64 + 1)
+                        && stored == Some(expected),
+                ) else {
+                    return Ok(etags);
+                };
+                etags.push(etag);
+            }
+            let next = extract_xml_tag(&xml, "NextPartNumberMarker").unwrap_or_default();
+            if extract_xml_tag(&xml, "IsTruncated") != Some("true")
+                || next.is_empty()
+                || next == marker
+            {
+                return Ok(etags);
+            }
+            next.clone_into(&mut marker);
+        }
+    }
+
+    /// Sends the missing parts and completes the upload.
+    #[expect(clippy::too_many_arguments)]
+    async fn multipart<F>(
+        &mut self,
+        client: &P115Client,
+        file: &mut tokio::fs::File,
+        size: u64,
+        state: MultipartState,
+        options: &UploadOptions,
+        checkpoint: Option<&CheckpointFile>,
+        notify: &mut F,
+    ) -> Result<(Option<String>, Option<u64>)>
+    where
+        F: FnMut(UploadStage, u64) + Send,
+    {
+        let upload_id = state.upload_id.clone();
         let result = self
-            .send_parts(client, file, size, upload_id, options, notify)
+            .send_parts(client, file, size, state, options, notify)
             .await;
-        if let Err(err) = &result
-            && !err.is_risk_signal()
-            && !matches!(
-                err,
+        let keep = match &result {
+            Ok(_) => false,
+            Err(P115Error::Transport(_) | P115Error::ApiError { code: 500.., .. }) => {
+                checkpoint.is_some()
+            }
+            Err(
                 P115Error::SessionExpired { .. }
-                    | P115Error::ApiError {
-                        code: 401 | 403 | 429,
-                        ..
-                    }
-            )
-        {
+                | P115Error::ApiError {
+                    code: 401 | 403 | 429,
+                    ..
+                },
+            ) => true,
+            Err(err) => err.is_risk_signal(),
+        };
+        if keep {
+            return result;
+        }
+        if let Some(checkpoint) = checkpoint {
+            checkpoint.clear();
+        }
+        if result.is_err() {
             let _ = self
                 .send(
                     Method::DELETE,
                     OssRequest {
-                        query: &[("uploadId", upload_id)],
+                        query: &[("uploadId", &upload_id)],
                         ..OssRequest::default()
                     },
                 )
@@ -540,7 +746,7 @@ impl OssTransfer {
         client: &P115Client,
         file: &mut tokio::fs::File,
         size: u64,
-        upload_id: &str,
+        state: MultipartState,
         options: &UploadOptions,
         notify: &mut F,
     ) -> Result<(Option<String>, Option<u64>)>
@@ -548,13 +754,15 @@ impl OssTransfer {
         F: FnMut(UploadStage, u64) + Send,
     {
         use std::fmt::Write as _;
-        let part_size = options
-            .part_size_bytes
-            .max(100 * 1024)
-            .max(size.div_ceil(10_000));
-        let mut sent = 0;
-        let mut xml = String::from("<CompleteMultipartUpload>");
-        for n in 1..=size.div_ceil(part_size) {
+        let MultipartState {
+            upload_id,
+            part_size,
+            mut etags,
+        } = state;
+        let mut sent = size.min(etags.len() as u64 * part_size);
+        file.seek(SeekFrom::Start(sent)).await.map_err(file_error)?;
+        notify(UploadStage::Uploading, sent);
+        for n in (etags.len() as u64 + 1)..=size.div_ceil(part_size) {
             self.refresh_if_needed(client, options).await?;
             let length = part_size.min(size - sent);
             let body = read_part(file, length).await?;
@@ -565,25 +773,30 @@ impl OssTransfer {
             .await
             .map_err(|_| protocol("OSS part checksum task failed"))?
             .map_err(file_error)?;
-            let etag = self
-                .send_part(n, upload_id, &md5, body, options.max_part_retries)
-                .await?;
-            let _ = write!(
-                xml,
-                "<Part><PartNumber>{n}</PartNumber><ETag>{etag}</ETag></Part>"
+            etags.push(
+                self.send_part(n, &upload_id, &md5, body, options.max_part_retries)
+                    .await?,
             );
             sent += length;
             notify(UploadStage::Uploading, sent);
         }
         check_file_end(file).await?;
         self.refresh_if_needed(client, options).await?;
+        let mut xml = String::from("<CompleteMultipartUpload>");
+        for (idx, etag) in etags.iter().enumerate() {
+            let _ = write!(
+                xml,
+                "<Part><PartNumber>{}</PartNumber><ETag>{etag}</ETag></Part>",
+                idx + 1
+            );
+        }
         xml.push_str("</CompleteMultipartUpload>");
         notify(UploadStage::Completing, sent);
         let response = self
             .send(
                 Method::POST,
                 OssRequest {
-                    query: &[("uploadId", upload_id)],
+                    query: &[("uploadId", &upload_id)],
                     content_type: "application/xml",
                     body: Bytes::from(xml),
                     callback: true,
@@ -639,12 +852,7 @@ impl OssTransfer {
                         .headers()
                         .get("ETag")
                         .and_then(|tag| tag.to_str().ok())
-                        .filter(|tag| {
-                            !tag.is_empty()
-                                && tag
-                                    .bytes()
-                                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'"' | b'-'))
-                        })
+                        .filter(|tag| is_valid_etag(tag))
                         .map(str::to_owned)
                         .ok_or_else(|| protocol("missing or invalid OSS part ETag"));
                 }
@@ -666,6 +874,13 @@ impl OssTransfer {
             }
         }
     }
+}
+
+fn is_valid_etag(tag: &str) -> bool {
+    !tag.is_empty()
+        && tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'"' | b'-'))
 }
 
 async fn read_part(file: &mut tokio::fs::File, size: u64) -> Result<Bytes> {
@@ -1015,5 +1230,153 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    async fn mock_resume(server: &MockServer, parts: ResponseTemplate) {
+        Mock::given(method("POST")).and(path("/open/upload/resume"))
+            .and(body_string_contains("pick_code=ticket-pc"))
+            .respond_with(envelope(&json!({"bucket":"test-bucket","object":"object","pick_code":"ticket-pc","callback":{"callback":"{}","callback_var":"{}"}})))
+            .expect(1).mount(server).await;
+        Mock::given(method("GET"))
+            .and(path("/test-bucket/object"))
+            .and(query_param("uploadId", "mock-upload"))
+            .respond_with(parts)
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
+    async fn mock_part(server: &MockServer, number: &str, hits: u64) {
+        Mock::given(method("PUT"))
+            .and(path("/test-bucket/object"))
+            .and(query_param("partNumber", number))
+            .respond_with(
+                ResponseTemplate::new(200).insert_header("ETag", format!("\"etag-{number}\"")),
+            )
+            .expect(hits)
+            .mount(server)
+            .await;
+    }
+
+    async fn mock_sts(server: &MockServer) {
+        Mock::given(method("GET")).and(path("/open/upload/get_token"))
+            .respond_with(envelope(&json!([{"endpoint":"https://oss-cn-shenzhen.aliyuncs.com","AccessKeyId":"mock-key","AccessKeySecret":"mock-secret","SecurityToken":"mock-sts"}])))
+            .mount(server).await;
+    }
+
+    struct CheckpointDir(PathBuf);
+
+    impl CheckpointDir {
+        fn new() -> Self {
+            let file = Input::new(b"");
+            Self(file.0.with_extension("checkpoints"))
+        }
+
+        fn files(&self) -> usize {
+            std::fs::read_dir(&self.0).map_or(0, Iterator::count)
+        }
+    }
+
+    impl Drop for CheckpointDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Runs an upload that loses the connection on part 2 and leaves a checkpoint behind.
+    async fn interrupted_upload(input: &Input, dir: &CheckpointDir) {
+        let server = MockServer::start().await;
+        let options = UploadOptions {
+            checkpoint_dir: Some(dir.0.clone()),
+            ..mock_multipart(&server).await
+        };
+        mock_part(&server, "1", 1).await;
+        Mock::given(method("PUT"))
+            .and(query_param("partNumber", "2"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(0)
+            .mount(&server)
+            .await;
+        assert!(
+            upload_file(&client(&server), &input.0, 123, options, |_| {})
+                .await
+                .is_err()
+        );
+        assert_eq!(dir.files(), 1);
+    }
+
+    #[tokio::test]
+    async fn resumed_upload_sends_only_missing_parts() {
+        let (input, dir) = (Input::new(&vec![1; 204_801]), CheckpointDir::new());
+        interrupted_upload(&input, &dir).await;
+
+        let server = MockServer::start().await;
+        mock_sts(&server).await;
+        mock_resume(&server, ResponseTemplate::new(200).set_body_string(
+            "<ListPartsResult><IsTruncated>false</IsTruncated><Part><PartNumber>1</PartNumber><ETag>&quot;etag-1&quot;</ETag><Size>102400</Size></Part></ListPartsResult>",
+        )).await;
+        Mock::given(path("/open/upload/init"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+        mock_part(&server, "1", 0).await;
+        mock_part(&server, "2", 1).await;
+        mock_part(&server, "3", 1).await;
+        Mock::given(method("POST"))
+            .and(path("/test-bucket/object"))
+            .and(body_string_contains(
+                "<PartNumber>1</PartNumber><ETag>\"etag-1\"</ETag>",
+            ))
+            .and(body_string_contains("<PartNumber>3</PartNumber>"))
+            .respond_with(envelope(&json!({"file_id":13})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let options = UploadOptions {
+            checkpoint_dir: Some(dir.0.clone()),
+            multipart_threshold_bytes: 1,
+            ..opts(&server)
+        };
+        let mut sent = Vec::new();
+        let result = upload_file(&client(&server), &input.0, 123, options, |p| {
+            if p.stage == UploadStage::Uploading {
+                sent.push(p.bytes_sent);
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(result.file_id, Some(13));
+        assert_eq!(result.pickcode.as_deref(), Some("ticket-pc"));
+        assert_eq!(sent, [102_400, 204_800, 204_801]);
+        assert_eq!(dir.files(), 0);
+    }
+
+    #[tokio::test]
+    async fn expired_multipart_upload_starts_over() {
+        let (input, dir) = (Input::new(&vec![1; 204_801]), CheckpointDir::new());
+        interrupted_upload(&input, &dir).await;
+
+        let server = MockServer::start().await;
+        mock_sts(&server).await;
+        mock_resume(&server, ResponseTemplate::new(404)).await;
+        Mock::given(path("/open/upload/init"))
+            .respond_with(envelope(&json!({"status":2,"file_id":"9"})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let options = UploadOptions {
+            checkpoint_dir: Some(dir.0.clone()),
+            ..opts(&server)
+        };
+        let result = upload_file(&client(&server), &input.0, 123, options, |_| {})
+            .await
+            .unwrap();
+        assert!(result.instant_uploaded);
+        assert_eq!(dir.files(), 0);
     }
 }

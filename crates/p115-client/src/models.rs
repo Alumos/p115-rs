@@ -456,6 +456,39 @@ pub struct OfflineTaskPage {
     pub count: u64,
 }
 
+/// One file or folder in the recycle bin, from [`crate::P115Client::recycle_list`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecycleEntry {
+    /// Recycle bin ID; differs from the file ID the entry had before deletion.
+    pub id: u64,
+    pub name: String,
+    pub is_dir: bool,
+    pub size_bytes: u64,
+    /// Unix seconds.
+    pub deleted_at: Option<i64>,
+    /// Folder the entry was deleted from.
+    pub parent_cid: Option<u64>,
+    pub parent_name: Option<String>,
+    pub pickcode: Option<String>,
+}
+
+/// One page of the recycle bin, newest deletion first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecyclePage {
+    pub entries: Vec<RecycleEntry>,
+    /// Total entries in the recycle bin, not counting files inside deleted folders.
+    pub count: u64,
+    /// The account asks for its 6-digit security key before deleting for good.
+    pub password_required: bool,
+}
+
+/// An entry 115 refused to restore, with its reason.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecycleRestoreFailure {
+    pub id: u64,
+    pub message: String,
+}
+
 /// Outcome of submitting one link with [`crate::P115Client::offline_add_urls`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OfflineAddResult {
