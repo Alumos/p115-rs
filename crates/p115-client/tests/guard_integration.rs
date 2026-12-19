@@ -1285,3 +1285,58 @@ async fn recycle_bin_cookie_never_clears_by_accident() {
     assert!(!page.password_required);
     client.recycle_clear(Some("123456")).await.expect("clear");
 }
+
+#[tokio::test]
+async fn cookie_upload_init_signs_with_uploadinfo_and_sends_ec115_body() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/files/uploadinfo"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "state": true, "user_id": 12345, "userkey": "ABCDEF0123"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/4.0/initupload.php"))
+        .and(wiremock::matchers::query_param_contains("k_ec", ""))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![0_u8; 32]))
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    let client = P115Client::builder(Credentials::Cookie("UID=1_A1_1; CID=c; SEID=s".into()))
+        .mock_all_domains(server.uri())
+        .build()
+        .expect("client");
+    let req = p115_client::UploadInitRequest {
+        file_name: "movie.mkv".to_owned(),
+        file_size: 2_000_000,
+        target_cid: 42,
+        file_sha1: "0123456789ABCDEF0123456789ABCDEF01234567".to_owned(),
+        pre_sha1: String::new(),
+        sign_key: None,
+        sign_val: None,
+        pick_code: None,
+    };
+    // The mock cannot speak ec115, so the reply fails to decrypt; uploadinfo is still read once.
+    for _ in 0..2 {
+        assert!(matches!(
+            client.upload_init(&req).await,
+            Err(P115Error::Cipher(_))
+        ));
+    }
+    let requests = server.received_requests().await.expect("recorded");
+    let upload = requests
+        .iter()
+        .find(|r| r.url.path() == "/4.0/initupload.php")
+        .expect("initupload sent");
+    assert!(!String::from_utf8_lossy(&upload.body).contains("userkey="));
+    assert!(
+        upload
+            .headers
+            .get("user-agent")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ua| ua.contains("115wangpan_android"))
+    );
+}

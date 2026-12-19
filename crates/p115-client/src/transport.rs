@@ -29,6 +29,8 @@ pub enum ApiDomain {
     CloudDownload,
     LifeApi,
     MyApi,
+    /// `uplb.115.com`, the cookie upload scheduler.
+    UploadApi,
 }
 
 #[derive(Debug, Clone)]
@@ -48,6 +50,16 @@ pub(crate) struct RequestSpec<'a> {
     pub coalesce_key: Option<String>,
     pub include_auth: bool,
     pub enforce_api_state: bool,
+    /// Sends `body` as-is and passes the response bytes through `decode` before JSON parsing
+    /// (ec115-encrypted endpoints); `form` is ignored when set.
+    pub raw: Option<&'a RawExchange<'a>>,
+}
+
+/// An opaque request body with its response decoder.
+pub(crate) struct RawExchange<'a> {
+    pub content_type: &'static str,
+    pub body: Vec<u8>,
+    pub decode: &'a (dyn Fn(&[u8]) -> Result<Vec<u8>> + Send + Sync),
 }
 
 /// Receives rotated tokens for the same `OpenAPI` grant before the failed request is retried.
@@ -83,6 +95,7 @@ pub(crate) struct GuardedTransport {
     cloud_pool: EndpointPool,
     life_pool: EndpointPool,
     my_pool: EndpointPool,
+    upload_pool: EndpointPool,
 }
 
 impl GuardedTransport {
@@ -102,6 +115,7 @@ impl GuardedTransport {
         cloud_pool: Option<EndpointPool>,
         life_pool: Option<EndpointPool>,
         my_pool: Option<EndpointPool>,
+        upload_pool: Option<EndpointPool>,
     ) -> Result<Self> {
         policy.validate()?;
         let http = reqwest::Client::builder()
@@ -149,6 +163,10 @@ impl GuardedTransport {
             my_pool: my_pool.unwrap_or_else(|| {
                 EndpointPool::new(vec!["https://my.115.com".to_owned()], Arc::clone(clock))
                     .expect("static my URL is valid")
+            }),
+            upload_pool: upload_pool.unwrap_or_else(|| {
+                EndpointPool::new(vec!["https://uplb.115.com".to_owned()], Arc::clone(clock))
+                    .expect("static upload URL is valid")
             }),
         })
     }
@@ -270,6 +288,7 @@ impl GuardedTransport {
             coalesce_key: None,
             include_auth: false,
             enforce_api_state: true,
+            raw: None,
         };
         let response = match self
             .execute_once(&spec, None, &Credentials::Anonymous)
@@ -333,7 +352,11 @@ impl GuardedTransport {
         if let Some(min) = min_timeout {
             req = req.timeout(self.default_timeout.max(min));
         }
-        if let Some(form) = spec.form {
+        if let Some(raw) = spec.raw {
+            req = req
+                .header(reqwest::header::CONTENT_TYPE, raw.content_type)
+                .body(raw.body.clone());
+        } else if let Some(form) = spec.form {
             req = req.form(form);
         }
 
@@ -454,7 +477,19 @@ impl GuardedTransport {
             }
         };
 
-        let body: Value = match serde_json::from_slice(&body_bytes) {
+        let decoded = match spec.raw {
+            Some(raw) => match (raw.decode)(&body_bytes) {
+                Ok(plain) => Some(plain),
+                Err(err) => {
+                    self.circuit_breaker.record_transport_abort(permit);
+                    pool.report_failure(base_url, false);
+                    return Err(err);
+                }
+            },
+            None => None,
+        };
+        let body_bytes = decoded.as_deref().unwrap_or(&body_bytes);
+        let body: Value = match serde_json::from_slice(body_bytes) {
             Ok(json) => json,
             Err(err) => {
                 self.circuit_breaker.record_transport_abort(permit);
@@ -529,6 +564,7 @@ impl GuardedTransport {
             ApiDomain::CloudDownload => &self.cloud_pool,
             ApiDomain::LifeApi => &self.life_pool,
             ApiDomain::MyApi => &self.my_pool,
+            ApiDomain::UploadApi => &self.upload_pool,
         }
     }
 }

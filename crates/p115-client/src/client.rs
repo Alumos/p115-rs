@@ -32,6 +32,10 @@ use crate::transport::{
 
 /// App version the cookie cloud-download (`/lixianssp/`) endpoint expects.
 const CLOUD_DOWNLOAD_APP_VERSION: &str = "36.2.28";
+/// App version signed into cookie upload (`initupload.php`) requests.
+const UPLOAD_APP_VERSION: &str = "36.2.28";
+/// Salt of the cookie upload request token.
+const UPLOAD_TOKEN_SALT: &str = "Qclm8MGWUv59TnrR0XPg";
 /// Page size for cookie-account cloud download task lists.
 const OFFLINE_PAGE_SIZE: u32 = 30;
 const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -127,6 +131,7 @@ impl P115ClientBuilder {
             ApiDomain::CloudDownload,
             ApiDomain::LifeApi,
             ApiDomain::MyApi,
+            ApiDomain::UploadApi,
         ] {
             self.overrides.insert(domain, vec![url.clone()]);
         }
@@ -149,6 +154,7 @@ impl P115ClientBuilder {
         let cloud_pool = take_pool(ApiDomain::CloudDownload)?;
         let life_pool = take_pool(ApiDomain::LifeApi)?;
         let my_pool = take_pool(ApiDomain::MyApi)?;
+        let upload_pool = take_pool(ApiDomain::UploadApi)?;
 
         let transport = GuardedTransport::new(
             self.credentials,
@@ -165,10 +171,12 @@ impl P115ClientBuilder {
             cloud_pool,
             life_pool,
             my_pool,
+            upload_pool,
         )?;
 
         Ok(P115Client {
             transport: Arc::new(transport),
+            upload_identity: Arc::default(),
         })
     }
 }
@@ -177,6 +185,8 @@ impl P115ClientBuilder {
 #[derive(Clone)]
 pub struct P115Client {
     transport: Arc<GuardedTransport>,
+    /// `(user_id, userkey)` for cookie uploads, fetched once.
+    upload_identity: Arc<tokio::sync::OnceCell<(String, String)>>,
 }
 
 impl P115Client {
@@ -236,6 +246,7 @@ impl P115Client {
                 coalesce_key: None,
                 include_auth: false,
                 enforce_api_state: true,
+                raw: None,
             })
             .await?;
 
@@ -292,6 +303,7 @@ impl P115Client {
                     coalesce_key: None,
                     include_auth: false,
                     enforce_api_state: false,
+                    raw: None,
                 },
                 QR_LONG_POLL_MIN_TIMEOUT,
             )
@@ -349,6 +361,7 @@ impl P115Client {
                 coalesce_key: None,
                 include_auth: false,
                 enforce_api_state: true,
+                raw: None,
             })
             .await?;
 
@@ -428,6 +441,7 @@ impl P115Client {
                 coalesce_key: None,
                 include_auth: false,
                 enforce_api_state: true,
+                raw: None,
             })
             .await?;
 
@@ -485,6 +499,7 @@ impl P115Client {
                     coalesce_key: None,
                     include_auth: false,
                     enforce_api_state: false,
+                    raw: None,
                 },
                 QR_LONG_POLL_MIN_TIMEOUT,
             )
@@ -539,6 +554,7 @@ impl P115Client {
                 coalesce_key: None,
                 include_auth: false,
                 enforce_api_state: true,
+                raw: None,
             })
             .await?;
 
@@ -561,6 +577,7 @@ impl P115Client {
                 coalesce_key: None,
                 include_auth: false,
                 enforce_api_state: true,
+                raw: None,
             })
             .await?;
 
@@ -582,6 +599,7 @@ impl P115Client {
                 coalesce_key: Some("open_user_info".to_owned()),
                 include_auth: true,
                 enforce_api_state: true,
+                raw: None,
             })
             .await?;
 
@@ -632,6 +650,7 @@ impl P115Client {
                 coalesce_key: Some("user_info".to_owned()),
                 include_auth: true,
                 enforce_api_state: true,
+                raw: None,
             })
             .await?;
 
@@ -680,6 +699,7 @@ impl P115Client {
                     coalesce_key: Some("open_user_info".to_owned()),
                     include_auth: true,
                     enforce_api_state: true,
+                    raw: None,
                 })
                 .await?;
             let space_obj = resp
@@ -703,6 +723,7 @@ impl P115Client {
                 coalesce_key: Some("space_info".to_owned()),
                 include_auth: true,
                 enforce_api_state: true,
+                raw: None,
             })
             .await?;
 
@@ -753,6 +774,7 @@ impl P115Client {
                 coalesce_key: Some(coalesce),
                 include_auth: true,
                 enforce_api_state: true,
+                raw: None,
             })
             .await?;
 
@@ -837,6 +859,7 @@ impl P115Client {
                 coalesce_key: Some(format!("fs_file:{file_id}")),
                 include_auth: true,
                 enforce_api_state: true,
+                raw: None,
             })
             .await?;
 
@@ -892,6 +915,7 @@ impl P115Client {
                 coalesce_key: None,
                 include_auth: true,
                 enforce_api_state: true,
+                raw: None,
             })
             .await?;
 
@@ -945,6 +969,7 @@ impl P115Client {
                 coalesce_key: None,
                 include_auth: true,
                 enforce_api_state: true,
+                raw: None,
             })
             .await?;
         Ok(())
@@ -990,6 +1015,7 @@ impl P115Client {
                 coalesce_key: None,
                 include_auth: true,
                 enforce_api_state: true,
+                raw: None,
             })
             .await?;
         Ok(())
@@ -1025,6 +1051,7 @@ impl P115Client {
                 coalesce_key: None,
                 include_auth: true,
                 enforce_api_state: true,
+                raw: None,
             })
             .await?;
         Ok(())
@@ -1063,6 +1090,7 @@ impl P115Client {
                 coalesce_key: None,
                 include_auth: true,
                 enforce_api_state: true,
+                raw: None,
             })
             .await?;
         Ok(())
@@ -1097,6 +1125,7 @@ impl P115Client {
                 coalesce_key: Some(coalesce),
                 include_auth: true,
                 enforce_api_state: true,
+                raw: None,
             })
             .await?;
 
@@ -1140,6 +1169,7 @@ impl P115Client {
                 coalesce_key: Some(coalesce),
                 include_auth: true,
                 enforce_api_state: true,
+                raw: None,
             })
             .await?;
 
@@ -1193,6 +1223,7 @@ impl P115Client {
                 coalesce_key: Some(coalesce),
                 include_auth: true,
                 enforce_api_state: true,
+                raw: None,
             })
             .await?;
 
@@ -1284,6 +1315,7 @@ impl P115Client {
                 coalesce_key: None,
                 include_auth: true,
                 enforce_api_state: true,
+                raw: None,
             })
             .await?;
         Ok(())
@@ -1330,6 +1362,7 @@ impl P115Client {
                 coalesce_key: Some(coalesce),
                 include_auth: true,
                 enforce_api_state: true,
+                raw: None,
             })
             .await?;
 
@@ -1383,6 +1416,7 @@ impl P115Client {
                 coalesce_key: None,
                 include_auth: true,
                 enforce_api_state: true,
+                raw: None,
             })
             .await?;
 
@@ -1414,6 +1448,7 @@ impl P115Client {
                 coalesce_key: None,
                 include_auth: true,
                 enforce_api_state: true,
+                raw: None,
             })
             .await?;
 
@@ -1457,6 +1492,7 @@ impl P115Client {
                     coalesce_key: None,
                     include_auth: true,
                     enforce_api_state: false,
+                    raw: None,
                 })
                 .await?
                 .body
@@ -1492,6 +1528,7 @@ impl P115Client {
                     coalesce_key: None,
                     include_auth: true,
                     enforce_api_state: false,
+                    raw: None,
                 })
                 .await?
                 .body;
@@ -1540,6 +1577,7 @@ impl P115Client {
                 coalesce_key: None,
                 include_auth: true,
                 enforce_api_state: true,
+                raw: None,
             })
             .await?;
         Ok(parse_offline_page(&resp.body, page))
@@ -1588,6 +1626,7 @@ impl P115Client {
                     coalesce_key: None,
                     include_auth: true,
                     enforce_api_state: true,
+                    raw: None,
                 })
                 .await?;
         }
@@ -1620,6 +1659,7 @@ impl P115Client {
                 coalesce_key: None,
                 include_auth: true,
                 enforce_api_state: true,
+                raw: None,
             })
             .await?;
         Ok(parse_recycle_page(&resp.body))
@@ -1700,6 +1740,7 @@ impl P115Client {
                 coalesce_key: None,
                 include_auth: true,
                 enforce_api_state: true,
+                raw: None,
             })
             .await?;
         Ok(resp.body)
@@ -1732,6 +1773,9 @@ impl P115Client {
             ));
         }
         let sha1 = upload_sha1(&req.file_sha1)?;
+        if !self.is_openapi() {
+            return self.upload_init_cookie(req, &target, sha1).await;
+        }
         let mut form = vec![
             ("file_name".to_owned(), req.file_name.clone()),
             ("file_size".to_owned(), req.file_size.to_string()),
@@ -1760,27 +1804,105 @@ impl P115Client {
                 sha1,
                 size_bytes: req.file_size,
             }),
-            Some(7) => {
-                let (start, end_inclusive) = first_str(&data, &["sign_check"])
-                    .and_then(|range| range.split_once('-'))
-                    .and_then(|(start, end)| {
-                        Some((start.parse::<u64>().ok()?, end.parse::<u64>().ok()?))
-                    })
-                    .filter(|&(start, end)| start <= end && end < req.file_size)
-                    .ok_or_else(|| {
-                        P115Error::Transport("invalid upload sign_check range".to_owned())
-                    })?;
-                Ok(UploadInitOutcome::RangeChallenge {
-                    sign_key: upload_field(&data, &["sign_key"])?,
-                    start,
-                    end_inclusive,
-                })
-            }
+            Some(7) => range_challenge(&data, req.file_size),
             Some(1) => Ok(UploadInitOutcome::OssUpload(upload_ticket(&data, &target)?)),
             _ => Err(P115Error::Transport(
                 "unexpected OpenAPI upload status".to_owned(),
             )),
         }
+    }
+
+    /// Cookie upload init (`uplb.115.com/4.0/initupload.php`): only instant uploads are
+    /// supported, so a file 115 does not already hold is an error rather than an OSS ticket.
+    async fn upload_init_cookie(
+        &self,
+        req: &UploadInitRequest,
+        target: &str,
+        sha1: String,
+    ) -> Result<UploadInitOutcome> {
+        let (user_id, user_key) = self.cookie_upload_identity().await?;
+        let timestamp = u32::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_secs()),
+        )
+        .unwrap_or(u32::MAX);
+        let form = cookie_upload_form(&CookieUploadFields {
+            user_id: &user_id,
+            user_key: &user_key,
+            sha1: &sha1,
+            file_name: &req.file_name,
+            file_size: req.file_size,
+            target,
+            sign_key: req.sign_key.as_deref().unwrap_or(""),
+            sign_val: req.sign_val.as_deref().unwrap_or(""),
+            timestamp,
+        });
+        let cipher = p115_cipher::EcdhCipher::new()?;
+        let query = [("k_ec".to_owned(), cipher.encode_token(timestamp))];
+        let decode = |bytes: &[u8]| cipher.decrypt(bytes);
+        let raw = crate::transport::RawExchange {
+            content_type: "application/x-www-form-urlencoded",
+            body: cipher.encrypt(form.as_bytes()),
+            decode: &decode,
+        };
+        let user_agent = format!(
+            "Mozilla/5.0 115disk/{UPLOAD_APP_VERSION} 115Browser/{UPLOAD_APP_VERSION} 115wangpan_android/{UPLOAD_APP_VERSION}"
+        );
+        let resp = self
+            .transport
+            .execute(RequestSpec {
+                domain: ApiDomain::UploadApi,
+                kind: OperationKind::Write,
+                method: Method::POST,
+                path: "/4.0/initupload.php",
+                query: &query,
+                form: None,
+                user_agent_override: Some(&user_agent),
+                coalesce_key: None,
+                include_auth: true,
+                enforce_api_state: false,
+                raw: Some(&raw),
+            })
+            .await?;
+        parse_cookie_upload_init(&resp.body, req, sha1)
+    }
+
+    /// Reads (once) the user id and upload key cookie uploads are signed with.
+    async fn cookie_upload_identity(&self) -> Result<(String, String)> {
+        self.upload_identity
+            .get_or_try_init(|| async {
+                let resp = self
+                    .transport
+                    .execute(RequestSpec {
+                        domain: ApiDomain::WebApi,
+                        kind: OperationKind::Read,
+                        method: Method::GET,
+                        path: "/files/uploadinfo",
+                        query: &[],
+                        form: None,
+                        user_agent_override: None,
+                        coalesce_key: Some("uploadinfo".to_owned()),
+                        include_auth: true,
+                        enforce_api_state: true,
+                        raw: None,
+                    })
+                    .await?;
+                let user_id = resp
+                    .body
+                    .get("user_id")
+                    .and_then(value_to_u64)
+                    .filter(|id| *id > 0)
+                    .ok_or_else(|| {
+                        P115Error::Transport("missing user_id in uploadinfo".to_owned())
+                    })?;
+                let user_key = first_str(&resp.body, &["userkey"]).ok_or_else(|| {
+                    P115Error::Transport("missing userkey in uploadinfo".to_owned())
+                })?;
+                Ok((user_id.to_string(), user_key.to_owned()))
+            })
+            .await
+            .cloned()
     }
 
     /// Gets the OSS ticket for an existing `OpenAPI` upload (does not resume transfer itself).
@@ -1838,6 +1960,7 @@ impl P115Client {
                 coalesce_key: None,
                 include_auth: true,
                 enforce_api_state: true,
+                raw: None,
             })
             .await?;
         response
@@ -1870,6 +1993,7 @@ impl P115Client {
                 coalesce_key: None,
                 include_auth: true,
                 enforce_api_state: false,
+                raw: None,
             })
             .await?;
         Ok(resp.body)
@@ -1888,6 +2012,112 @@ fn upload_sha1(value: &str) -> Result<String> {
         return Err(P115Error::InvalidInput("invalid upload SHA-1".to_owned()));
     }
     Ok(value.to_ascii_uppercase())
+}
+
+fn range_challenge(data: &Value, file_size: u64) -> Result<UploadInitOutcome> {
+    let (start, end_inclusive) = first_str(data, &["sign_check"])
+        .and_then(|range| range.split_once('-'))
+        .and_then(|(start, end)| Some((start.parse::<u64>().ok()?, end.parse::<u64>().ok()?)))
+        .filter(|&(start, end)| start <= end && end < file_size)
+        .ok_or_else(|| P115Error::Transport("invalid upload sign_check range".to_owned()))?;
+    Ok(UploadInitOutcome::RangeChallenge {
+        sign_key: upload_field(data, &["sign_key"])?,
+        start,
+        end_inclusive,
+    })
+}
+
+struct CookieUploadFields<'a> {
+    user_id: &'a str,
+    user_key: &'a str,
+    sha1: &'a str,
+    file_name: &'a str,
+    file_size: u64,
+    target: &'a str,
+    sign_key: &'a str,
+    sign_val: &'a str,
+    timestamp: u32,
+}
+
+/// Builds the signed, sorted `initupload.php` form (before ec115 encryption). Empty fields are
+/// left out, as the server expects.
+fn cookie_upload_form(f: &CookieUploadFields<'_>) -> String {
+    use p115_cipher::{md5_hex_lower, sha1_hex_upper};
+    let inner = sha1_hex_upper(format!("{}{}{}0", f.user_id, f.sha1, f.target).as_bytes())
+        .to_ascii_lowercase();
+    let sig = sha1_hex_upper(format!("{}{inner}000000", f.user_key).as_bytes());
+    let token = md5_hex_lower(
+        format!(
+            "{UPLOAD_TOKEN_SALT}{}{}{}{}{}{}{}{UPLOAD_APP_VERSION}",
+            f.sha1,
+            f.file_size,
+            f.sign_key,
+            f.sign_val,
+            f.user_id,
+            f.timestamp,
+            md5_hex_lower(f.user_id.as_bytes()),
+        )
+        .as_bytes(),
+    );
+    let size = f.file_size.to_string();
+    let t = f.timestamp.to_string();
+    let mut fields = [
+        ("appversion", UPLOAD_APP_VERSION),
+        ("fileid", f.sha1),
+        ("filename", f.file_name),
+        ("filesize", size.as_str()),
+        ("sig", sig.as_str()),
+        ("sign_key", f.sign_key),
+        ("sign_val", f.sign_val),
+        ("t", t.as_str()),
+        ("target", f.target),
+        ("token", token.as_str()),
+        ("topupload", "true"),
+        ("userid", f.user_id),
+        ("userkey", f.user_key),
+    ];
+    fields.sort_unstable_by_key(|(key, _)| *key);
+    let mut out = url::form_urlencoded::Serializer::new(String::new());
+    for (key, value) in fields {
+        if !value.is_empty() {
+            out.append_pair(key, value);
+        }
+    }
+    out.finish()
+}
+
+fn parse_cookie_upload_init(
+    body: &Value,
+    req: &UploadInitRequest,
+    sha1: String,
+) -> Result<UploadInitOutcome> {
+    let data = match body.get("data") {
+        Some(inner @ Value::Object(_)) if inner.get("status").is_some() => inner,
+        _ => body,
+    };
+    match first_i64(data, &["status"]) {
+        Some(2) => Ok(UploadInitOutcome::InstantSuccess {
+            pickcode: first_str(data, &["pickcode", "pick_code"]).map(str::to_owned),
+            file_id: data
+                .get("file_id")
+                .or_else(|| data.get("fid"))
+                .and_then(value_to_u64),
+            file_name: req.file_name.clone(),
+            sha1,
+            size_bytes: req.file_size,
+        }),
+        Some(7) => range_challenge(data, req.file_size),
+        Some(1) => Err(P115Error::ApiError {
+            code: 1,
+            message: "115 上没有这个文件可供秒传".to_owned(),
+        }),
+        _ => Err(P115Error::ApiError {
+            code: first_i64(data, &["statuscode", "errno", "code"]).unwrap_or(-1),
+            message: first_str(data, &["statusmsg", "error", "message", "msg"])
+                .unwrap_or("115 秒传初始化失败")
+                .to_owned(),
+        }),
+    }
 }
 
 fn upload_field(data: &Value, keys: &[&str]) -> Result<String> {
@@ -2574,7 +2804,7 @@ mod upload_auth_tests {
     #[tokio::test]
     async fn upload_refuses_root_and_non_openapi_credentials() {
         let client = P115Client::new(Credentials::Cookie("UID=1_A1_2".to_owned())).unwrap();
-        let mut request = UploadInitRequest {
+        let request = UploadInitRequest {
             file_name: "test".into(),
             file_size: 1,
             target_cid: 0,
@@ -2588,10 +2818,90 @@ mod upload_auth_tests {
             client.upload_init(&request).await,
             Err(P115Error::RootMoveForbidden)
         ));
-        request.target_cid = 1;
+        // Cookie accounts may only instant-upload; real transfers need OpenAPI credentials.
         assert!(matches!(
-            client.upload_init(&request).await,
+            client.upload_get_token().await,
             Err(P115Error::InvalidInput(_))
+        ));
+    }
+}
+
+#[cfg(test)]
+mod cookie_upload_tests {
+    use super::*;
+
+    fn request() -> UploadInitRequest {
+        UploadInitRequest {
+            file_name: "a b.mkv".to_owned(),
+            file_size: 1_048_576,
+            target_cid: 999,
+            file_sha1: "0123456789ABCDEF0123456789ABCDEF01234567".to_owned(),
+            pre_sha1: String::new(),
+            sign_key: None,
+            sign_val: None,
+            pick_code: None,
+        }
+    }
+
+    #[test]
+    fn cookie_upload_form_is_signed_sorted_and_skips_empty_fields() {
+        let form = cookie_upload_form(&CookieUploadFields {
+            user_id: "12345",
+            user_key: "ABCDEF0123",
+            sha1: "0123456789ABCDEF0123456789ABCDEF01234567",
+            file_name: "a b.mkv",
+            file_size: 1_048_576,
+            target: "U_1_999",
+            sign_key: "",
+            sign_val: "",
+            timestamp: 1_700_000_000,
+        });
+        assert_eq!(
+            form,
+            "appversion=36.2.28&fileid=0123456789ABCDEF0123456789ABCDEF01234567\
+             &filename=a+b.mkv&filesize=1048576&sig=FC139EE693A31FC93305597A41309DE035F692EC\
+             &t=1700000000&target=U_1_999&token=beb30459899b2438e8ec720e02214c60\
+             &topupload=true&userid=12345&userkey=ABCDEF0123"
+        );
+    }
+
+    #[test]
+    fn cookie_upload_init_parses_instant_challenge_and_miss() {
+        let req = request();
+        let sha1 = req.file_sha1.clone();
+        let done = parse_cookie_upload_init(
+            &json!({"status": 2, "statuscode": 0, "pickcode": "abcdefgh1234"}),
+            &req,
+            sha1.clone(),
+        )
+        .expect("instant");
+        assert!(matches!(
+            done,
+            UploadInitOutcome::InstantSuccess { pickcode: Some(ref pc), .. } if pc == "abcdefgh1234"
+        ));
+
+        let challenge = parse_cookie_upload_init(
+            &json!({"status": 7, "sign_key": "k", "sign_check": "100-199"}),
+            &req,
+            sha1.clone(),
+        )
+        .expect("challenge");
+        assert!(matches!(
+            challenge,
+            UploadInitOutcome::RangeChallenge { ref sign_key, start: 100, end_inclusive: 199 } if sign_key == "k"
+        ));
+
+        assert!(matches!(
+            parse_cookie_upload_init(&json!({"status": 1}), &req, sha1.clone()),
+            Err(P115Error::ApiError { code: 1, .. })
+        ));
+        assert!(matches!(
+            parse_cookie_upload_init(
+                &json!({"status": 0, "statuscode": 701, "statusmsg": "空间不足"}),
+                &req,
+                sha1
+            ),
+            Err(P115Error::ApiError { code: 701, ref message }) if message == "空间不足"
         ));
     }
 }
